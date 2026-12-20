@@ -52,7 +52,7 @@
   },
   "scripts": {
     "check": "node --input-type=module -e \"import {readdirSync} from 'node:fs'; import {execFileSync} from 'node:child_process'; for(const file of ['client.js', ...['lib','test','scripts'].flatMap(d=>readdirSync(d).filter(f=>/\\.m?js$/.test(f)).map(f=>d+'/'+f))]) execFileSync(process.execPath,['--check',file],{stdio:'inherit'})\"",
-    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs test/voice-and-web-api.test.mjs test/session-lock-and-mimo.test.mjs test/dual-monitor.test.mjs test/dual-monitor-native.test.mjs",
+    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs test/voice-and-web-api.test.mjs test/session-lock-and-mimo.test.mjs test/dual-monitor.test.mjs test/dual-monitor-native.test.mjs test/vision-stream.test.mjs",
     "bench": "node scripts/benchmark-actuators.mjs",
     "test:live": "node --test test/uia-and-deskdive.live.test.mjs"
   }

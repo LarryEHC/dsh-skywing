@@ -12,7 +12,8 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 桌面插件。你可以在对�
 
 - **独立页面**：左侧栏 **更多 → Skywing 控屏与语音**，与插件市场、技能、画廊并列。同一面板也在 **设置 → Skywing 控屏与语音** 和插件卡片里。
 - **Trinity 三层**：DSH 主脑规划，视觉小脑看图定位，执行器落地。三者各自可换，互不越权。
-- **四种语音路由**：实时管家、对话 + MiMo、直连小脑、陪伴。百炼 Qwen Omni 与 Gemini Live 二选一。
+- **五种语音路由**：实时管家、极速视频流、对话 + MiMo、直连小脑、陪伴。百炼 Qwen Omni 与 Gemini Live 二选一。
+- **极速视频流**：以 0.5 / 1 / 2 FPS 把屏幕画面连续送给实时模型，模型用 `fast_act` 直接点击、拖动、按键，不经过视觉小脑。
 - **副屏双光标领地**：AI 只在副屏动作，你的鼠标留在主屏；鼠标进入副屏即暂停。
 - **快**：一次实测（双 4K 屏，热态）截图约 57 ms，截图 + UIA 控件约 71 ms。用 `npm run bench` 在自己的机器上复测。
 - **零构建、零新增依赖**：`client.js` 直接由 DSH 加载；除 DSH 自带的模块外，不引入任何 npm 包。
@@ -50,14 +51,26 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 桌面插件。你可以在对�
 
 ![副屏双光标领地与两级投递流程图](./docs/assets/dual-monitor-workflow.svg)
 
-### 四种语音路由
+### 五种语音路由
 
 | 模式 | 适合场景 | 行为 |
 | --- | --- | --- |
 | 实时管家 `realtime_butler` | 边聊边操作 | 实时模型对话，可调用小脑，也可委托 DSH 主脑。 |
+| 极速视频流 `vision_stream` | 需要即时反应的连续操作 | 实时模型持续看到屏幕，用 `fast_act` 直接操作；复杂目标仍可交给小脑或主脑。 |
 | 对话 + MiMo `conversation` | 给当前对话口述任务 | 实时服务转写，主脑作答；可用小米 MiMo 逐句播报。关闭自动发送可先检查草稿。 |
 | 直连小脑 `direct_subbrain` | 简单、目标明确的控屏 | 实时服务直接调用桌面工具，不额外委托主脑。 |
 | 陪伴 `escort_only` | 只看进度或听回复 | 不开启实时语音连接和麦克风；默认静音，可切换 MiMo 播报。 |
+
+### 极速视频流（`vision_stream`）
+
+在控制条的路由里选 **极速视频流**，或在 **实时语音** 里设为默认路由。实时模型不再等小脑看图，而是自己看连续画面并直接动手。
+
+- **画面**：默认每秒 1 帧，可在控制条即时切换 0.5 / 1 / 2 FPS，无需重连。每帧是目标屏幕的 JPEG，默认不超过 768×432（`voice.videoMaxSize`，范围 320×180 至 1280×720）。百炼 Qwen Omni 与 Gemini Live 均可用。
+- **何时停止推流**：暂停、退出、切换路由、语音断开或出错、插件关闭时立即停止。物理鼠标进入副屏期间不发送画面，离开后恢复。有桌面任务占用时跳过该帧。口头喊停会中断正在进行的输入并松开按键，随后画面恢复，以免模型凭旧画面操作。截图连续失败 4 次后停止推流，需重新开始语音。
+- **`fast_act` 直驱**：一次调用一个动作：`click`、`double_click`、`right_click`、`move`、`drag`、`scroll`、`key`、`text`，坐标为 0 到 1 的归一化值。它跳过视觉小脑和 UIA，复用 3 秒内的最新一帧，目标是把一次交互压到约 300–500 ms（取决于模型和网络，离线测试不覆盖这一指标）。会话锁、桌面互斥锁、`tiered` 分级确认、副屏领地和物理鼠标检测照常生效；格式错误或越界的参数直接拒绝，不会碰桌面。
+- **按住按键 `hold_ms`**：`key` 可带 `hold_ms`（0–5000 毫秒）持续按住。仅原生副屏执行器的 **智能瞬借瞬还** 支持；**绝对零打扰** 和 DeskDive 会明确拒绝，不会偷偷改成轻点。按住期间目标窗口持有键盘焦点，系统光标已先归还。时间到、物理鼠标进入副屏、焦点离开目标窗口、喊停或暂停、工作进程断开，都会立即松开全部按键（约每 25 ms 检查一次）。
+- **费用**：画面按帧计入实时模型的输入用量，帧率越高费用越高，长时间开启前请先查看服务商的计费。
+- **不要用于带内核级反作弊的竞技游戏**（例如 Vanguard、EasyAntiCheat、BattlEye 保护的游戏）。合成输入和连续截屏可能被判定为作弊并导致封号。请只用于单机游戏、办公软件和你有权自动化的程序。
 
 ### 配置语音服务
 
@@ -72,8 +85,8 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 桌面插件。你可以在对�
 完整的威胁模型与边界见 [docs/SECURITY.md](./docs/SECURITY.md)。要点：
 
 - 密码框留空会保留原密钥。设置与密钥分别保存在 `<DSH_HOME>/skywing/config.json` 和受限的 `secrets.json`。不要把密钥写入模型 ID、网址或仓库。保存的设置优先于插件行默认值；`enabled` 与 `allowedWorkspaces` 仍受宿主配置限制。工作区白名单非空时，语音入口因无法验证目录而不能直接观察或操作桌面。
-- 视觉小脑接收截图及控件，实时语音服务接收音频、文字及工具摘要，MiMo 接收待朗读的文本。避免敏感画面和口述密码。界面文字及控件标签不可信。
-- `tiered` 在高风险批次执行前请求确认，`step-confirm` 每步确认，`unrestricted` 会削弱保护。出现 `needs_confirmation` 时请检查原因并亲自处理敏感操作。紧急时点 **停止并释放**；口头停止依赖识别，已派发的动作无法撤销。
+- 视觉小脑接收截图及控件，实时语音服务接收音频、文字及工具摘要，极速视频流模式下还会持续接收目标屏幕的画面，MiMo 接收待朗读的文本。避免敏感画面和口述密码。界面文字及控件标签不可信。
+- `tiered` 在高风险批次执行前请求确认，`step-confirm` 每步确认，`unrestricted` 会削弱保护。`fast_act` 不读取 UIA 控件，只能依据模型给出的理由和按键组合判断风险；处理删除、发送、支付类操作时请改用 `step-confirm` 或其他路由。出现 `needs_confirmation` 时请检查原因并亲自处理敏感操作。紧急时点 **停止并释放**；口头停止依赖识别，已派发的动作无法撤销。
 
 ### 测试和只读基准
 
@@ -83,7 +96,7 @@ npm test
 npm run bench
 ```
 
-前两项分别检查语法和运行模拟执行器的离线测试：不启动 DeskDive，不发送任何鼠标键盘输入，不请求任何模型。基准需要两块屏幕和 DeskDive，可设置 `DESKDIVE_BINARY` 指向可执行文件；保持同一副屏场景稳定。每种执行器单独冷启动一次，随后执行 10 轮截图 + UIA，输出耗时、JPEG 字节数及控件数，不点击、不按键、不调用模型。`npm run test:live` 也会读取真实桌面，仅在获得许可后运行。
+前两项分别检查语法和运行 7 个套件共 154 项模拟执行器的离线测试：不启动 DeskDive，不发送任何鼠标键盘输入，不请求任何模型。基准需要两块屏幕和 DeskDive，可设置 `DESKDIVE_BINARY` 指向可执行文件；保持同一副屏场景稳定。每种执行器单独冷启动一次，随后执行 10 轮截图 + UIA，输出耗时、JPEG 字节数及控件数，不点击、不按键、不调用模型。`npm run test:live` 也会读取真实桌面，仅在获得许可后运行。
 
 ### 许可
 
@@ -97,7 +110,8 @@ Skywing is a Windows desktop-control plugin for DeepSeek Harness (DSH). Describe
 
 - **Its own page**: sidebar **More → Skywing Control**, beside the plugin market, skills and gallery. The same panel also lives under **Settings → Skywing Control** and on the plugin card.
 - **Trinity**: the DSH planner plans, a vision sub-brain grounds, an actuator acts. Each layer is replaceable and none reaches into another.
-- **Four voice routes**: Realtime Butler, Conversation + MiMo, Direct Sub-Brain and Escort, over DashScope Qwen Omni or Gemini Live.
+- **Five voice routes**: Realtime Butler, Live Vision Stream, Conversation + MiMo, Direct Sub-Brain and Escort, over DashScope Qwen Omni or Gemini Live.
+- **Live vision stream**: screen frames reach the realtime model at 0.5, 1 or 2 FPS, and the model acts through `fast_act` without the vision sub-brain.
 - **Secondary-display territory**: the AI acts only on the secondary display while your pointer stays on the primary; entering the secondary display pauses it.
 - **Fast**: one measured run (dual 4K displays, warm) took about 57 ms to capture and about 71 ms to capture and read UIA controls. Run `npm run bench` for your own numbers.
 - **No build, no added dependencies**: DSH loads `client.js` as is, and nothing is installed beyond the modules DSH already ships.
@@ -126,16 +140,27 @@ This is coordinate isolation, not a security sandbox. Applications may activate 
 
 ### Voice and credentials
 
-Bind a conversation to the current browser tab. Pause keeps the lease; exit releases it. **Realtime Butler** can delegate to either the planner or the desktop sub-brain. **Conversation + MiMo** transcribes into the bound conversation and reads the planner's response. **Direct Sub-Brain** routes desktop commands directly. **Escort** opens no microphone or realtime connection and can narrate replies through MiMo.
+Bind a conversation to the current browser tab. Pause keeps the lease; exit releases it. **Realtime Butler** can delegate to either the planner or the desktop sub-brain. **Conversation + MiMo** transcribes into the bound conversation and reads the planner's response. **Direct Sub-Brain** routes desktop commands directly. **Escort** opens no microphone or realtime connection and can narrate replies through MiMo. **Live Vision Stream** is described next.
+
+### Live vision stream (`vision_stream`)
+
+Choose **Live vision stream** as the route in the dock, or as the default route under **Realtime voice**. The realtime model watches the screen continuously and acts itself instead of waiting for the sub-brain.
+
+- **Frames.** One frame per second by default; switch between 0.5, 1 and 2 FPS in the dock without reconnecting. Each frame is a JPEG of the target display, at most 768×432 by default (`voice.videoMaxSize`, from 320×180 to 1280×720). DashScope Qwen Omni and Gemini Live are both supported.
+- **When frames stop.** Pause, exit, a route switch, a voice disconnect or error, and plugin shutdown stop the feed at once. No frame is sent while the physical pointer is on the secondary display; the feed resumes when it leaves. A frame is skipped while a desktop task holds the desktop. A spoken stop aborts input in flight and releases held keys, then the feed resumes so the model never acts on a stale picture. After four consecutive capture failures the feed stops until voice is restarted.
+- **`fast_act`.** One action per call: `click`, `double_click`, `right_click`, `move`, `drag`, `scroll`, `key` or `text`, with coordinates normalized to 0..1. It skips the sub-brain and UIA and reuses the latest frame if it is under three seconds old. The design target is roughly 300–500 ms per interaction; that depends on the model and the network and is not covered by the offline tests. The session lock, the desktop mutex, tiered confirmation, the secondary-display territory and the physical-pointer check all still apply. Malformed or out-of-range arguments are refused before anything touches the desktop.
+- **Held keys (`hold_ms`).** A `key` action may carry `hold_ms` from 0 to 5000 ms. Only the native backend in **flash borrow** mode supports it; **background only** and DeskDive refuse it instead of silently tapping. During a hold the target window owns keyboard focus and the system pointer has already been given back. All keys are released when the time is up, the physical pointer enters the secondary display, focus leaves the target window, you stop or pause, or the worker disconnects, checked about every 25 ms.
+- **Cost.** Frames are billed as realtime model input, and a higher frame rate costs more. Check your provider's pricing before leaving it on.
+- **Do not use it with competitive games protected by kernel anti-cheat** such as Vanguard, EasyAntiCheat or BattlEye. Synthetic input and continuous capture can be treated as cheating and get an account banned. Use it for single-player games, office software and programs you are entitled to automate.
 
 1. For microphone input choose **DashScope** with a matching Beijing or Singapore key (`DASHSCOPE_API_KEY`) and a workspace ID for Qwen 3.8, or **Gemini Live** with a Google AI Studio key (`GEMINI_API_KEY`) and an available Live model. An empty workspace ID is looked up in the file named by `DESKDIVE_CONFIG`, then in `qwen38-realtime.toml` beside the DeskDive executable, then in `~/.config/deskdive/`. Gemini's optional HTTP CONNECT proxy fails closed. Save before reconnecting. The connection test verifies the handshake only.
 2. For **Xiaomi MiMo** narration, enter a MiMo API key or set `MIMO_API_KEY`. Defaults: `https://api.xiaomimimo.com/v1`, `mimo-v2.5-tts`, `mimo_default`. Existing voice-mode settings can be inherited. Free quotas depend on the account and provider; realtime audio and vision may incur separate charges.
-3. Settings and credentials live separately under `<DSH_HOME>/skywing/`. Blank key fields preserve saved credentials. A nonempty workspace allowlist prevents direct voice desktop access. The vision provider receives screenshots and labels, realtime services receive audio, text and tool summaries, and MiMo receives narration text. Avoid sensitive content.
+3. Settings and credentials live separately under `<DSH_HOME>/skywing/`. Blank key fields preserve saved credentials. A nonempty workspace allowlist prevents direct voice desktop access. The vision provider receives screenshots and labels, realtime services receive audio, text and tool summaries plus continuous frames of the target display in live vision mode, and MiMo receives narration text. Avoid sensitive content.
 
-Keep tiered confirmation enabled. Treat UI labels as untrusted. Never bypass `needs_confirmation`; only the trusted Cordis service can confirm an explicitly reviewed batch. Emergency stop cannot undo dispatched actions. The full threat model is in [docs/SECURITY.md](./docs/SECURITY.md).
+Keep tiered confirmation enabled. Treat UI labels as untrusted. Never bypass `needs_confirmation`; only the trusted Cordis service can confirm an explicitly reviewed batch. `fast_act` reads no UIA controls, so its risk check sees only the reason the model states and the key chord; use `step-confirm` or another route for deleting, sending or paying. Emergency stop cannot undo dispatched actions. The full threat model is in [docs/SECURITY.md](./docs/SECURITY.md).
 
 ### Development and license
 
-`npm run check` checks syntax. `npm test` runs offline tests against simulated actuators: no DeskDive process, no mouse or keyboard input, no model requests. With two monitors, set `DESKDIVE_BINARY` if needed and run `npm run bench` on a stable desktop. The read-only benchmark reports one cold and ten warm capture + UIA samples per backend, including JPEG size and control counts. It sends no input or model requests. Both the benchmark and `npm run test:live` access real desktop contents; run only with permission.
+`npm run check` checks syntax. `npm test` runs 154 offline tests in seven suites against simulated actuators: no DeskDive process, no mouse or keyboard input, no model requests. With two monitors, set `DESKDIVE_BINARY` if needed and run `npm run bench` on a stable desktop. The read-only benchmark reports one cold and ten warm capture + UIA samples per backend, including JPEG size and control counts. It sends no input or model requests. Both the benchmark and `npm run test:live` access real desktop contents; run only with permission.
 
 Skywing is [MIT licensed](./LICENSE). DeskDive is a separate MIT OR Apache-2.0 project. No DeskDive code or binary is bundled. See [NOTICE](./NOTICE).

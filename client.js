@@ -16,6 +16,8 @@ window.__ModuleLoader__.load({
       cursorPause: '副屏领地状态', cursorInside: '物理鼠标在副屏，已暂停', cursorOutside: '未因鼠标暂停',
       voiceTitle: '语音会话', voiceDesc: '路由决定谁来听、谁来做；播报嘴决定谁来说。保存后在下一次连接生效。',
       inputMode: '说话方式', bargeInMode: '打断方式', silenceMs: '思考停顿静音时长 (ms)', silenceHint: '1500ms 默认 / 2500ms 慢思考 / 4000ms 长停顿', routeMode: '默认路由', speechOutputMode: '默认播报嘴', autoSend: '自动发送', mimoVoice: 'MiMo 音色', mimoBaseUrl: 'MiMo 接口地址', mimoModel: 'MiMo 模型',
+      routeVision: '极速视频流 (高帧率直驱)', videoFps: '视频帧率', visionLive: '视频流', visionPaused: '鼠标在副屏已停推',
+      visionHint: '视频流模式会持续向语音服务发送屏幕画面。帧率越高费用越高，请勿用于受反作弊保护的游戏。',
       route_realtime_butler: '实时管家 (0.3s秒回)', route_conversation: '对话+控屏 (主脑前台)', route_direct_subbrain: '极速纯控屏', route_escort_only: '0费护航',
       input_toggle: '自由说 · 停顿发送', input_hold: '按住说话 · 松手才发', barge_auto: '自动发声打断', barge_manual: '手动打断',
       mouth_mimo: '小米 MiMo (免费)', mouth_mute: '静音省钱', mouth_realtime: 'Realtime 原生',
@@ -26,7 +28,7 @@ window.__ModuleLoader__.load({
       provider: '小脑渠道', model: '模型', custom: '自定义 ID', effort: '思考档位', safety: '安全模式', monitor: '默认屏幕', all: '全桌面',
       uia: '启用 UIA 控件定位', batch: '每批最多动作', steps: '默认最大步数', path: 'DeskDive 程序路径',
       save: '保存', discard: '撤销改动', saved: '已保存，下次任务或连接生效，无需重启 DSH。', error: '操作失败，请检查配置和连接。', loading: '正在读取…',
-      kind: '语音服务', region: '区域', workspace: '工作空间 ID', speaker: '音色', audioOnly: '仅音频输入（不传屏幕画面）', proxy: 'HTTP 代理（可选）',
+      kind: '语音服务', region: '区域', workspace: '工作空间 ID', speaker: '音色', audioOnly: '仅音频输入（视频流模式除外）', proxy: 'HTTP 代理（可选）',
       detected: '已检测 ••••', empty: '未检测到', key: 'API Key（留空保留）',
       keyDashscope: '阿里云百炼 API Key（独立保存，不影响 Gemini）', keyGemini: 'Google Gemini API Key（独立保存，不影响百炼）',
       credDashscope: '百炼 Key', credGemini: 'Gemini Key', credMimo: '小米 MiMo', configured: '已配置', notConfigured: '未配置', reused: '已复用 voice-mode',
@@ -63,6 +65,8 @@ window.__ModuleLoader__.load({
       cursorPause: 'Cursor territory', cursorInside: 'Paused: physical cursor on secondary display', cursorOutside: 'No cursor pause',
       voiceTitle: 'Voice session', voiceDesc: 'The route decides who listens and who acts; the speech output decides who talks. Applies on the next connection.',
       inputMode: 'Input mode', bargeInMode: 'Interruption mode', silenceMs: 'Silence duration (ms)', silenceHint: '1500ms default / 2500ms thinking / 4000ms long pause', routeMode: 'Default route', speechOutputMode: 'Default speech output', autoSend: 'Auto send', mimoVoice: 'MiMo voice', mimoBaseUrl: 'MiMo base URL', mimoModel: 'MiMo model',
+      routeVision: 'Live vision stream (fast direct)', videoFps: 'Video frame rate', visionLive: 'Live video', visionPaused: 'Stream paused: cursor on secondary display',
+      visionHint: 'Live vision continuously sends screen frames to the voice provider. Higher FPS costs more. Avoid games with anti-cheat protection.',
       route_realtime_butler: 'Realtime butler (0.3 s replies)', route_conversation: 'Conversation + control (main brain)', route_direct_subbrain: 'Direct desktop control', route_escort_only: 'Escort only (no voice cost)',
       input_toggle: 'Open mic · send on pause', input_hold: 'Hold to talk · send on release', barge_auto: 'Interrupt by speaking', barge_manual: 'Manual interruption',
       mouth_mimo: 'Xiaomi MiMo (free)', mouth_mute: 'Muted', mouth_realtime: 'Realtime native',
@@ -73,7 +77,7 @@ window.__ModuleLoader__.load({
       provider: 'Provider', model: 'Model', custom: 'Custom ID', effort: 'Reasoning effort', safety: 'Safety mode', monitor: 'Default monitor', all: 'Full desktop',
       uia: 'Enable UIA targeting', batch: 'Max batch actions', steps: 'Default max steps', path: 'DeskDive executable',
       save: 'Save', discard: 'Discard', saved: 'Saved for the next task or connection. No DSH restart required.', error: 'Request failed. Check settings and connection.', loading: 'Loading…',
-      kind: 'Voice provider', region: 'Region', workspace: 'Workspace ID', speaker: 'Voice', audioOnly: 'Audio input only (no screen frames)', proxy: 'HTTP proxy (optional)',
+      kind: 'Voice provider', region: 'Region', workspace: 'Workspace ID', speaker: 'Voice', audioOnly: 'Audio input only (except live vision)', proxy: 'HTTP proxy (optional)',
       detected: 'Detected ••••', empty: 'Not detected', key: 'API key (blank to keep)',
       keyDashscope: 'DashScope API key (stored separately from Gemini)', keyGemini: 'Gemini API key (stored separately from DashScope)',
       credDashscope: 'DashScope key', credGemini: 'Gemini key', credMimo: 'Xiaomi MiMo', configured: 'Configured', notConfigured: 'Not configured', reused: 'Reused from voice-mode',
@@ -310,7 +314,12 @@ window.__ModuleLoader__.load({
     const lease = lock => query + '&lease=' + lock.lockedAt;
     const owns = lock => lock.locked && lock.ownerTabId === TAB_ID;
     const options = (prefix, ids) => ids.map(id => ({ id, name: t(prefix + id) }));
-    const routes = () => options('route_', ['realtime_butler', 'conversation', 'direct_subbrain', 'escort_only']);
+    const routes = () => [{ id: 'realtime_butler', name: t('route_realtime_butler') }, { id: 'vision_stream', name: t('routeVision') },
+      ...options('route_', ['conversation', 'direct_subbrain', 'escort_only'])];
+    const fpsOptions = [0.5, 1, 2].map(id => ({ id, name: id + ' FPS' }));
+    const optionValue = (key, value) => key === 'videoFps' ? Number(value) : value;
+    // Language-neutral telemetry: rate, frames sent, last frame size and capture time.
+    const visionStats = v => v.fps + ' FPS · #' + (v.framesSent ?? 0) + ' · ' + Math.round((v.lastBytes ?? 0) / 1024) + ' KB · ' + (v.lastCaptureMs ?? 0) + ' ms';
     const inputs = () => options('input_', ['toggle', 'hold']);
     const interruptions = () => options('barge_', ['auto', 'manual']);
     const mouths = () => options('mouth_', ['mimo', 'mute', 'realtime']);
@@ -493,7 +502,7 @@ window.__ModuleLoader__.load({
         if (type === 'lock') return bind(e);
         if (type === 'main_brain_dispatch') {
           const { lock } = snapshot;
-          if (!owns(lock) || lock.paused || lock.routeMode !== 'realtime_butler' || lock.lockedAt !== e.lockedAt || lock.sessionId !== e.sessionId) return;
+          if (!owns(lock) || lock.paused || !['realtime_butler', 'vision_stream'].includes(lock.routeMode) || lock.lockedAt !== e.lockedAt || lock.sessionId !== e.sessionId) return;
           void (async () => {
             const session = service('sessions')?.binding?.(lock.sessionId)?.session;
             if (typeof session?.prompt !== 'function') throw new Error(t('errDispatch'));
@@ -502,6 +511,7 @@ window.__ModuleLoader__.load({
           })().catch(failed);
           return;
         }
+        if (type === 'vision') update({ vision: e });
         if (type === 'desktop') update({ running: e.running });
         if (type === 'state') {
           update({ state: e.state });
@@ -536,7 +546,7 @@ window.__ModuleLoader__.load({
         stream = new EventSource(originBase() + API + 'events' + query, { withCredentials: true });
         stream.onopen = () => { connected = true; update({ error: '' }); for (const finish of [...opened]) finish(true); };
         stream.onerror = () => { connected = false; if (snapshot.lock.locked) update({ error: t('reconnecting') }); };
-        for (const type of ['lock', 'state', 'desktop', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'main_brain_dispatch', 'tts_audio']) {
+        for (const type of ['lock', 'state', 'desktop', 'vision', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'main_brain_dispatch', 'tts_audio']) {
           stream.addEventListener(type, event => receive(type, JSON.parse(event.data)));
         }
       }
@@ -633,7 +643,7 @@ window.__ModuleLoader__.load({
           ...(group === 'voice' && key === 'kind' && { model: presets[kinds.indexOf(val)][0] }), ...(key === 'provider' && { model: data.models[val]?.[0]?.id ?? '' }) } }));
       }
       function field(label, group, key, choices, custom = false, attrs = {}) {
-        const current = value(group, key), update = e => change(group, key, e.target.value);
+        const current = value(group, key), update = e => change(group, key, optionValue(key, e.target.value));
         const rows = choices?.map(x => typeof x === 'string' ? { id: x } : x);
         return h('label', null, t(label), rows && h('select', { value: rows.some(x => x.id === current) ? current : '', onChange: update },
           custom && h('option', { value: '' }, t('custom')), ...rows.map(x => h('option', { key: x.id, value: x.id }, x.name || x.id))),
@@ -663,7 +673,7 @@ window.__ModuleLoader__.load({
         h('span', null, status?.configured ? detail ?? `${t('configured')} · ${status.source}` : t('notConfigured')));
       const controls = h('div', { className: 'row' }, button(t('save'), save, 'primary', !dirty), button(t('discard'), reset, '', !dirty), dirty && h('small', null, t('dirty')));
       const speak = () => api('voice/text' + lease(lock), { text: utterance }).then(() => setUtterance('')).catch(failed);
-      const mute = !utterance || !owns(lock) || lock.paused || !['direct_subbrain', 'realtime_butler'].includes(lock.routeMode) || state === 'idle';
+      const mute = !utterance || !owns(lock) || lock.paused || !['direct_subbrain', 'realtime_butler', 'vision_stream'].includes(lock.routeMode) || state === 'idle';
       const fact = (name, ...detail) => [h('dt', { key: name + 'k' }, name === 'UIA' ? name : t(name)), h('dd', { key: name + 'v' }, ...detail)];
       return h('section', { className: root }, h('style', null, css),
         hero(h('div', { className: 'row' }, badge, binding,
@@ -693,6 +703,7 @@ window.__ModuleLoader__.load({
           credential(t('credMimo'), data.mimoCredential, data.mimoCredential?.source === 'voice-mode' ? t('reused') : undefined)),
         tab === 'voice' && h('article', { className: 'fields voice' }, head('voiceTitle', 'voiceDesc'),
           field('routeMode', 'voice', 'routeMode', routes()), field('speechOutputMode', 'voice', 'speechOutputMode', mouths()),
+          h('div', { className: 'hinted' }, field('videoFps', 'voice', 'videoFps', fpsOptions), h('small', null, t('visionHint'))),
           field('kind', 'voice', 'kind', [{ id: kinds[0], name: 'DashScope · Qwen Omni' }, { id: kinds[1], name: 'Gemini Live' }]),
           field('model', 'voice', 'model', presets[Number(gemini)], true),
           gemini ? field('proxy', 'voice', 'proxyUrl', null, false, { placeholder: 'http://127.0.0.1:18002' }) : field('region', 'voice', 'region', ['beijing', 'singapore']),
@@ -702,7 +713,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'hinted' }, field('silenceMs', 'voice', 'silenceMs', null, false, { type: 'number', min: 500, max: 5000, step: 1,
             onChange: e => change('voice', 'silenceMs', Number(e.target.value)) }), h('small', null, t('silenceHint'))),
           secret(t(gemini ? 'keyGemini' : 'keyDashscope'), gemini ? 'gemini' : 'dashscope', cred?.configured ? `${t('detected')} · ${cred.source}` : t('empty')),
-          h('div', { className: 'checks' }, toggle('autoSend', 'voice', 'autoSend'), toggle('audioOnly', 'voice', 'audioOnly'))),
+          h('div', { className: 'checks' }, toggle('autoSend', 'voice', 'autoSend'), value('voice', 'routeMode') !== 'vision_stream' && toggle('audioOnly', 'voice', 'audioOnly'))),
         tab === 'voice' && h('article', { className: 'card' }, head('mimoTitle', 'mimoDesc'),
           h('div', { className: 'fields' }, secret(t('mimoKey'), 'mimo', t('mimoKeyHint')),
             field('mimoVoice', 'voice', 'mimoVoice', null, false, { placeholder: data.mimoCredential?.voice || 'mimo_default' }),
@@ -726,6 +737,7 @@ window.__ModuleLoader__.load({
             ...fact('actuatorMode', t(status.actuator?.kind === 'dual-monitor' ? 'dualMode' : 'singleMode'), ' · ', t(status.actuator?.running ? 'running' : 'off')),
             ...fact('screens', screens.map(s => s.name).join(' / ') || t('empty')),
             ...fact('cursorPause', t(status.actuator?.pausedByCursor ? 'cursorInside' : 'cursorOutside')),
+            ...fact('visionLive', !status.vision?.active ? t('off') : status.vision.pausedByCursor ? t('visionPaused') : visionStats(status.vision)),
             ...fact('UIA', t(!status.uia?.supported ? 'unsupported' : status.uia.enabled ? 'on' : 'off'))),
           h('div', { className: 'row' }, button(t('test'), () => api('voice/test' + query, {}).then(() => notify('HTTP 101 · Switching Protocols')).catch(failed), 'primary', dirty),
             dirty && h('small', null, t('dirty')))));
@@ -757,7 +769,7 @@ window.__ModuleLoader__.load({
     }
     // Composer dock. Row 1: status, bound session, pause and exit. Row 2: live options and the subtitle.
     function Dock({ sessionId }) {
-      const { lock, state, main, playing, running, holding, subtitle, error } = useRuntime();
+      const { lock, state, main, playing, running, holding, subtitle, error, vision } = useRuntime();
       if (!lock.locked) return null;
       const disabled = !owns(lock);
       const busy = running || state === 'executing';
@@ -767,7 +779,7 @@ window.__ModuleLoader__.load({
       const tone = lock.paused ? 'warn' : state === 'error' ? 'bad' : busy || playing || main === 'thinking' || state === 'listening' || state === 'speaking' ? 'live'
         : lock.routeMode === 'escort_only' ? 'on' : state === 'connecting' ? 'warn' : undefined;
       const select = (key, name, choices) => h('select', { value: lock[key], disabled, title: name, 'aria-label': name,
-        onChange: e => skywingTabRuntime.options({ [key]: e.target.value }) }, ...choices.map(o => h('option', { key: o.id, value: o.id }, o.name)));
+        onChange: e => skywingTabRuntime.options({ [key]: optionValue(key, e.target.value) }) }, ...choices.map(o => h('option', { key: o.id, value: o.id }, o.name)));
       const voiced = lock.routeMode !== 'escort_only';
       return h('div', { className: 'sky dock' }, h('style', null, css),
         h('div', { className: 'row' }, h('span', { className: 'badge', 'data-tone': tone }, label),
@@ -799,6 +811,9 @@ window.__ModuleLoader__.load({
             }), 'ms')),
           h('label', { className: 'check' }, h('input', { type: 'checkbox', disabled, checked: lock.autoSend,
             onChange: e => skywingTabRuntime.options({ autoSend: e.target.checked }) }), t('autoSend')),
+          lock.routeMode === 'vision_stream' && select('videoFps', t('videoFps'), fpsOptions),
+          lock.routeMode === 'vision_stream' && !lock.paused && vision?.active && h('span', { className: 'badge', title: visionStats(vision) + '\n' + t('visionHint'),
+            'data-tone': vision.pausedByCursor ? 'warn' : 'live' }, vision.pausedByCursor ? t('visionPaused') : t('visionLive') + ' · ' + vision.fps + ' FPS'),
           (error || subtitle) && h('small', { role: 'status' }, error || subtitle.slice(-140))));
     }
     return {

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -15,6 +16,47 @@ using System.Windows.Forms;
 // Runs only in the isolated Windows PowerShell worker. All rectangles are physical pixels.
 public static class SkywingNative
 {
+  // PowerShell dispatch is synchronous. Keep reading the pipe while a key is
+  // down so cancellation can reach its finally block without killing the worker.
+  static readonly BlockingCollection<Tuple<string, int>> commands = new BlockingCollection<Tuple<string, int>>();
+  static volatile int cancelEpoch;
+  static int commandEpoch;
+  static Thread reader;
+
+  static void ReadPipe()
+  {
+    try
+    {
+      string line;
+      while ((line = Console.ReadLine()) != null)
+      {
+        if (line == "{\"method\":\"cancelHold\"}")
+          cancelEpoch++;
+        else
+          commands.Add(Tuple.Create(line, cancelEpoch));
+      }
+    }
+    catch (IOException) { /* A disconnected host also releases any held keys. */ }
+    finally
+    {
+      cancelEpoch++;
+      commands.CompleteAdding();
+    }
+  }
+
+  public static string ReadCommand()
+  {
+    if (reader == null)
+    {
+      reader = new Thread(ReadPipe) { IsBackground = true };
+      reader.Start();
+    }
+    Tuple<string, int> command;
+    if (!commands.TryTake(out command, Timeout.Infinite)) return null;
+    commandEpoch = command.Item2;
+    return command.Item1;
+  }
+
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
   struct Info
   {
@@ -852,7 +894,7 @@ public static class SkywingNative
     return focus != IntPtr.Zero && root != IntPtr.Zero && (focus == hwnd || focus == root || GetAncestor(focus, 2) == root);
   }
 
-  static object Borrow(bool show, string id, Rectangle area, bool guard, IntPtr hwnd, Point p, Point to, string type, string button, int count, int delta, string text, int[] keys)
+  static object Borrow(bool show, string id, Rectangle area, bool guard, IntPtr hwnd, Point p, Point to, string type, string button, int count, int delta, string text, int[] keys, int holdMs = 0)
   {
     for (int i = 0; i < 15 && Held(); i++)
       Thread.Sleep(20);
@@ -867,7 +909,7 @@ public static class SkywingNative
       return Pause(false);
     if (root == IntPtr.Zero || WindowFromPoint(p) != hwnd)
       return Block("Target changed");
-    bool focusRestored = true;
+    bool focusRestored = true, returnedCursor = false;
     try
     {
       if (!SetCursorPos(p.X, p.Y) || CursorPosition() != p)
@@ -890,24 +932,53 @@ public static class SkywingNative
         // focus inside the same top-level window.
         if (GetForegroundWindow() != root || thread == 0 || !GetGUIThreadInfo(thread, ref info) || !SameTopLevel(info.focus, hwnd, root))
           return Block("Target does not own keyboard focus");
-        var events = new List<Input>();
+        if (GetForegroundWindow() != root || CursorPosition() != p)
+          return Block("Target changed");
         if (type == "text")
+        {
+          var events = new List<Input>();
           foreach (char c in text)
           {
             events.Add(KeyEvent(0, c, 4));
             events.Add(KeyEvent(0, c, 6));
           }
+          if (GetForegroundWindow() != root || CursorPosition() != p)
+            return Block("Target changed");
+          Send(events.ToArray());
+        }
         else
         {
-          foreach (int key in keys)
-            events.Add(KeyEvent(key, 0, 0));
-          for (int i = keys.Length - 1; i >= 0; i--)
-            events.Add(KeyEvent(keys[i], 0, 2));
+          // Give back the borrowed cursor before monitoring user entry. Otherwise
+          // our own synthetic position inside the territory would cancel every hold.
+          if (holdMs > 0 && (!SetCursorPos(prev.X, prev.Y) || CursorPosition() != prev))
+            return Block("Cursor unavailable");
+          returnedCursor = holdMs > 0;
+          if (returnedCursor && commandEpoch != cancelEpoch)
+            return Block("Key hold cancelled");
+          Input[] downEvents = Array.ConvertAll(keys, key => KeyEvent(key, 0, 0));
+          Input[] upEvents = Array.ConvertAll(keys, key => KeyEvent(key, 0, 2));
+          Array.Reverse(upEvents);
+          if (GetForegroundWindow() != root || (holdMs > 0 && guard && area.Contains(CursorPosition())))
+            return Block("Target changed");
+          try
+          {
+            Send(downEvents);
+            // Sleep overshoots by a timer tick, so measure the hold against a clock.
+            var clock = Stopwatch.StartNew();
+            for (int total = Math.Min(holdMs, 5000), remaining = total; remaining > 0; remaining = total - (int)clock.ElapsedMilliseconds)
+            {
+              Thread.Sleep(Math.Min(remaining, 25));
+              if ((guard && area.Contains(CursorPosition())) || GetForegroundWindow() != root)
+                return Pause(guard && area.Contains(CursorPosition()));
+              if (commandEpoch != cancelEpoch)
+                return Block("Key hold cancelled");
+            }
+          }
+          finally
+          {
+            Send(upEvents);
+          }
         }
-
-        if (GetForegroundWindow() != root || CursorPosition() != p)
-          return Block("Target changed");
-        Send(events.ToArray());
       }
       else if (type == "drag")
       {
@@ -947,12 +1018,19 @@ public static class SkywingNative
       // The cursor must always be given back. Foreground is best-effort: the
       // foreground lock may deny a background process, and the user's window
       // may legitimately have closed or changed meanwhile.
-      bool restored = SetCursorPos(prev.X, prev.Y);
-      if (fg != IntPtr.Zero && GetForegroundWindow() != fg)
-        SetForegroundWindow(fg);
+      if (!returnedCursor)
+      {
+        bool restored = SetCursorPos(prev.X, prev.Y);
+        if (!restored)
+          throw new Exception("Cursor restoration failed; inspect desktop");
+      }
+      // Do not undo a user's own focus change during a sustained key press.
+      if (!returnedCursor || GetForegroundWindow() == root)
+      {
+        if (fg != IntPtr.Zero && GetForegroundWindow() != fg)
+          SetForegroundWindow(fg);
+      }
       focusRestored = fg == IntPtr.Zero || GetForegroundWindow() == fg;
-      if (!restored)
-        throw new Exception("Cursor restoration failed; inspect desktop");
     }
 
     if (show && (!guard || !area.Contains(CursorPosition())))
@@ -960,7 +1038,7 @@ public static class SkywingNative
     return Ok("flash-borrow", focusRestored);
   }
 
-  public static object Act(string id, int x, int y, int w, int h, bool guard, bool show, bool borrow, string type, int px, int py, int tx, int ty, string button, int count, int delta, string text, string[] chord, string intent)
+  public static object Act(string id, int x, int y, int w, int h, bool guard, bool show, bool borrow, string type, int px, int py, int tx, int ty, string button, int count, int delta, string text, string[] chord, string intent, int holdMs = 0)
   {
     var area = new Rectangle(x, y, w, h);
     var p = new Point(px, py);
@@ -997,12 +1075,14 @@ public static class SkywingNative
         // Skip Post where it would only pretend to deliver, so flash-borrow
         // really fires and focusless-only reports blocked honestly.
         bool postable = type == "scroll" || !(IgnoresPostedInput(ClassOf(hwnd)) || IgnoresPostedInput(ClassOf(GetAncestor(hwnd, 2))));
+        if (type == "key" && holdMs > 0)
+          postable = false;
         if (postable && Post(hwnd, p, type, button, count, delta, text, keys))
           result = Ok("postmessage");
         else if (!borrow)
           return Block("Control requires focus or physical cursor (focusless-only mode)");
         else
-          return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys);
+          return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys, holdMs);
       }
     }
 

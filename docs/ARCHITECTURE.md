@@ -36,6 +36,7 @@ way in rather than a fourth layer. Nothing below is a build artifact: the host l
 | Actuator | `lib/actuator-deskdive.js`, `lib/actuator-dual-monitor.js` | Capture, input, pause and stop | Interpret the goal |
 | UIA provider | `lib/uia-windows.js` | Numbered controls for the captured window | Input |
 | Voice | `lib/voice-dashscope.js`, `lib/voice-gemini-live.js` | Audio transport, transcripts, tool calls | Guess coordinates |
+| Vision stream | `lib/vision-stream.js` | Pacing live frames from the actuator to the voice socket | Input, or deciding anything |
 
 The shapes that cross these boundaries are listed in `lib/contracts.js`.
 
@@ -84,11 +85,12 @@ task resumes the backend. Pause is the session lock's job.
 ## Voice
 
 A voice adapter turns a provider's realtime protocol into one event stream: transcripts,
-audio, interruptions and tool calls. The four routes differ only in who answers and who acts:
+audio, interruptions and tool calls. The five routes differ only in who answers and who acts:
 
 | Route | Listens | Answers | Acts |
 | --- | --- | --- | --- |
 | `realtime_butler` | realtime model | realtime model, may ask the planner | sub-brain |
+| `vision_stream` | realtime model, which also sees live frames | realtime model, may ask the planner | realtime model through `fast_act`, or the sub-brain |
 | `conversation` | realtime model (transcription) | planner, optionally read by MiMo | planner's tools |
 | `direct_subbrain` | realtime model | realtime model | sub-brain |
 | `escort_only` | nothing | planner, optionally read by MiMo | planner's tools |
@@ -96,6 +98,57 @@ audio, interruptions and tool calls. The four routes differ only in who answers 
 `lib/session-lock.js` binds voice and desktop control to one conversation and one browser
 tab. Pausing keeps the binding and stops input; closing the tab releases it after a 10 s
 grace period; an emergency stop from any tab releases it at once.
+
+## Live vision stream
+
+In `vision_stream` the realtime model sees the screen itself, so a simple interaction no
+longer waits for a sub-brain round trip.
+
+```
+ actuator ──frame──▶ VisionStreamPump ──JPEG──▶ realtime model
+                                                     │ fast_act
+ actuator ◀──one action── orchestrator.actFast ◀─────┘
+```
+
+**`VisionStreamPump`** (`lib/vision-stream.js`) runs one capture at a time at 0.5, 1 or 2 FPS
+while the lock is held, unpaused, on this route, and the socket is live. A frame is at most
+768×432 by default and is captured without UIA. Changing the frame rate reschedules the same
+pump; changing the route, pausing, stopping voice, a socket error and shutdown stop it. An
+aborted capture may finish late, but its frame is dropped: it never reaches a replacement
+socket or the telemetry. A frame is skipped while a desktop task holds the mutex, and
+withheld while the physical pointer is on the secondary display. A capture failure is retried
+three times with backoff before the pump stops; a lost lease or socket stops it at once. A
+spoken stop stops the pump before the actuator and restarts it once the stop has settled.
+Status and the `vision` server-sent event carry counters only (rate, frames sent, last size
+and capture time), never the image, and neither starts an idle actuator.
+
+**DashScope audio-first rule.** DashScope rejects an image appended to a buffer that holds no
+audio (`Error append image before append audio.`). The adapter therefore prepends 100 ms of
+silence to the first image of every buffer, and tracks when that is needed again: after a
+clear, a manual commit, a server-side commit, and the rejection itself, which is treated as
+recoverable. Gemini Live takes frames as `realtimeInput.video` and needs no primer.
+
+**`fast_act`** is the route's own tool: one action per call, with normalized coordinates.
+`orchestrator.actFast` validates it with the same schema as a sub-brain batch, then runs a
+single step with no sub-brain and no UIA. It reuses the pump's latest frame when that frame
+is under three seconds old and belongs to the same owner, monitor and actuator; otherwise it
+captures one. A command that arrives during a frame capture waits for it instead of
+reporting busy. The safety preflight, the envelope check, the session lock and the territory
+guards are the ones every other action passes through. The route keeps `run_desktop_task`,
+`stop_desktop_task` and `ask_main_brain` for anything that needs more than one action.
+
+**Held keys.** A `key` action may carry `hold_ms` (0–5000). Only the native worker in flash
+borrow mode implements it: window messages cannot hold a key, so that path is skipped, and
+background-only mode and DeskDive report `blocked`. The worker takes focus, gives the pointer
+back, sends key-down, and polls about every 25 ms against a monotonic clock. It sends key-up
+in reverse order from a `finally` block when the time is up, the pointer enters the
+territory, focus leaves the target window, or the hold is cancelled. Cancellation is
+cooperative. PowerShell dispatch is synchronous, so a reader thread keeps consuming the pipe
+during a hold; a `cancelHold` line advances an epoch, and each command remembers the epoch it
+was read at, so a late cancel can never affect the next command. A closed pipe counts as a
+cancel. The host never kills the worker during a hold, because a killed process cannot run
+its `finally` block: its timeout is extended by the hold, and shutdown closes the pipe
+instead.
 
 ## Host and browser
 

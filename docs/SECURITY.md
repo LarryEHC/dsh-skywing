@@ -8,7 +8,7 @@ screens. This page states what it defends against, how, and what it does not att
 | Recipient | Receives |
 | --- | --- |
 | Vision provider (your DSH provider) | Screenshots of the selected display, UIA control names and IDs, the goal |
-| Realtime voice service (DashScope or Gemini) | Microphone audio, text you send, short tool result summaries |
+| Realtime voice service (DashScope or Gemini) | Microphone audio, text you send, short tool result summaries. On the `vision_stream` route only: JPEG frames of the target display at 0.5, 1 or 2 FPS |
 | Xiaomi MiMo (only when chosen as speech output) | The sentences to be read aloud |
 
 Nothing else is transmitted. No telemetry, no update check. Text-only use contacts the vision
@@ -43,6 +43,25 @@ the physical pointer entering that display pauses work.
 plugin shutdown all abort the task in flight and stop the actuator. Borrowed pointer position
 is always given back; borrowed focus is restored when Windows allows it.
 
+**Live frames stop with the session.** On the `vision_stream` route, frames flow only while
+the lock is held and unpaused and the voice socket is live. Pause, exit, a route switch, a
+voice stop or error and shutdown end the feed, and a capture already in flight is discarded
+rather than sent. No frame is sent while the physical pointer is on the secondary display.
+Status and events expose counters, never the image.
+
+**`fast_act` is validated, not trusted.** The realtime model's arguments pass the same fixed
+schema as a sub-brain batch: non-finite or out-of-range coordinates, a malformed chord or an
+out-of-range `hold_ms` are refused before the desktop is touched, and the voice session
+carries on. The call then goes through the session lock, the mutex, the confirmation tier,
+the stale-observation check and the territory guards. A nonempty workspace allowlist blocks
+it, as it blocks all voice-initiated desktop access.
+
+**Held keys always come up.** A sustained `hold_ms` key press is capped at five seconds and
+is released from a `finally` block when the time is up, the physical pointer enters the
+territory, focus leaves the target window, a stop or pause arrives, or the worker's pipe
+closes. The worker is never killed mid-hold. Backends that cannot hold a key refuse the
+action instead of tapping it.
+
 **Local API.** `/skywing/api/*` accepts only loopback or the host's own origin, rejects
 cross-site requests, and defers to the DSH connection policy when present. Settings are
 validated field by field against an allowlist. Only a fixed set of validation messages ever
@@ -68,6 +87,18 @@ global proxy agent.
 - **`unrestricted` removes the confirmation tier** and `allowedWorkspaces` only limits which
   workspaces may call the tools. Voice has no workspace, so a nonempty allowlist disables
   voice-initiated desktop access entirely.
+- **`fast_act` has less to check.** It skips UIA to stay fast, so the confirmation tier sees
+  only the reason the model states and the key chord, not the label of the control under the
+  click. A model that omits or misstates the reason can click a destructive button without a
+  prompt. Use `step-confirm`, which holds every `fast_act`, or another route for anything
+  irreversible.
+- **A held key holds focus.** For up to five seconds the target window is in the foreground,
+  so anything you type goes to it.
+- **Live frames are continuous disclosure and continuous cost.** Whatever crosses the target
+  display is sent to the realtime provider and billed as model input.
+- **Anti-cheat.** Synthetic input and continuous screen capture can be flagged by kernel
+  anti-cheat systems. Do not use Skywing, and the live vision route in particular, with
+  competitive games that run one.
 - **Dispatch is not delivery.** A posted message that an application ignores looks the same
   as one it handled. Observe again before retrying.
 - **Stop cannot undo.** Input already dispatched has happened.

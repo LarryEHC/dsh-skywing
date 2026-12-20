@@ -39,6 +39,8 @@
     "proxyUrl": "",
     "voice": "Tina",
     "audioOnly": true,
+    "videoFps": 1,
+    "videoMaxSize": [768, 432],
     "routeMode": "realtime_butler",
     "speechOutputMode": "realtime",
     "inputMode": "toggle",
