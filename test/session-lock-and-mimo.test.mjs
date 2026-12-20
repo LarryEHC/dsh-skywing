@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { setTimeout as delay, setImmediate as tick } from 'node:timers/promises';
@@ -13,6 +13,7 @@ import { DashScopeRealtimeVoice } from '../lib/voice-dashscope.js';
 import { MimoNarrator, SentenceSegmenter, mimoCredentialStatus, synthesizeMimo } from '../lib/tts-mimo.js';
 
 const owner = { tabId: 'tab-A', sessionId: 'A' };
+const conversation = { ...owner, routeMode: 'conversation', speechOutputMode: 'mimo' };
 const wav = Buffer.from('RIFF....WAVE').toString('base64');
 const response = () => Response.json({ choices: [{ message: { audio: { data: wav } } }] });
 function fixture(t) {
@@ -26,7 +27,7 @@ test('exclusive pair, immutable snapshots, no preemption, owner release and forc
   const lock = new SessionLock({ onStop: () => stops++ });
   lock.subscribe(s => changes.push(s));
   const first = lock.acquire(owner).lock;
-  assert.equal(first.routeMode, 'conversation'); assert.equal(first.speechOutputMode, 'mimo');
+  assert.equal(first.routeMode, 'realtime_butler'); assert.equal(first.speechOutputMode, 'realtime');
   for (const result of [lock.acquire({ ...owner, sessionId: 'B' }), lock.acquire({ ...owner, tabId: 'other' }),
     lock.updateOptions({ tabId: 'other', autoSend: false }), await lock.release({ tabId: 'other' })]) {
     assert.deepEqual(result, { ok: false, code: 'locked_by_other', status: 409, lock: first });
@@ -54,7 +55,7 @@ for (const kind of ['dashscope-qwen-omni-realtime', 'gemini-live']) {
       const gemini = kind === 'gemini-live', realtime = speechOutputMode === 'realtime';
       let receive, setup, stops = 0, tasks = 0;
       const events = [];
-      const voice = new DashScopeRealtimeVoice({ ...fixture(t), config: { kind, speechOutputMode },
+      const voice = new DashScopeRealtimeVoice({ ...fixture(t), config: { kind, speechOutputMode, routeMode: 'conversation' },
         orchestrator: { emergencyStop() { stops++; }, runTask() { tasks++; } },
         connect: (_, __, handlers) => {
           receive = data => handlers.message(JSON.stringify(data));
@@ -144,7 +145,7 @@ test('create-and-acquire workspace selection, conflict and locked-only dispatch;
   const created = [], sent = [];
   const { api, post, actuator, url } = await host(t, { workspaceRegistry: { list: () => [{ id: 'first' }] },
     sessionController: { create(opts) { created.push(opts); return { sessionId: 'A' }; }, resolveAgent: id => ({ agent: { send: text => sent.push([id, text]) } }) } });
-  const result = await post('lock/create-and-acquire', owner);
+  const result = await post('lock/create-and-acquire', conversation);
   assert.equal(result.lock.sessionId, 'A'); assert.equal(result.sessionId, 'A');
   await post('lock/create-and-acquire', owner, 409); assert.deepEqual(created, [{ workspaceId: 'first' }]);
   for (const path of ['lock/acquire', 'lock/options', 'lock/release', 'voice/start', 'voice/audio', 'voice/stop', 'session/dispatch']) {
@@ -178,7 +179,7 @@ test('owner SSE receives retained utterance and disconnect stops voice and deskt
     receive = handlers.message; return { send() {}, close() {} };
   } });
   const { api, post, url, actuator } = await host(t, {}, { voice, graceMs: 150 });
-  await post('lock/acquire', owner); await post('voice/start', owner);
+  await post('lock/acquire', conversation); await post('voice/start', owner);
   receive(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', transcript: '读一下' }));
   const other = (await fetch(url + 'events?tabId=other')).body.getReader();
   const decoder = new TextDecoder();
@@ -222,7 +223,7 @@ test('main stream tap is transparent, owner-only SSE, ignores auxiliary sessions
     const out = await Array.fromAsync(hook(options, async function* () { yield* chunks; }));
     assert.deepEqual(out, chunks);
   }
-  await run(owner); await post('lock/acquire', owner);
+  await run(owner); await post('lock/acquire', conversation);
   await run({ sessionId: 'B' }); await run({ ...owner, purpose: 'auxiliary' }); await run({});
   await run(owner);
   let wire = ''; const decoder = new TextDecoder();
@@ -253,7 +254,7 @@ test('all four slots, one persistent SSE/mic across A → B, disabled non-owner 
   const window = { crypto: { randomUUID: () => owner.tabId }, __ModuleLoader__: { load({ factory }) { plugin = factory(() => react); } } };
   const track = { stop() { stopped++; } };
   runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), {
-    window, EventSource, AudioContext, AbortController,
+    window, EventSource, AudioContext, AbortController, clearTimeout, setTimeout,
     navigator: { mediaDevices: { getUserMedia() { opened++; return { getAudioTracks: () => [track], getTracks: () => [track] }; } } },
     fetch: async (url, req) => { posts.push([url, JSON.parse(req.body)]); return Response.json({ ok: true }); },
   });
@@ -310,7 +311,7 @@ test('stop words: true commands stop, ordinary sentences with 停/取消 pass th
   assert.equal(isStopCommand('停', false), false, 'a partial "停" may still become 停车场');
   for (const kind of ['dashscope-qwen-omni-realtime', 'gemini-live']) {
     let receive, stops = 0; const events = [];
-    const voice = new DashScopeRealtimeVoice({ ...fixture(t), config: { kind }, orchestrator: { emergencyStop() { stops++; } },
+    const voice = new DashScopeRealtimeVoice({ ...fixture(t), config: { kind, routeMode: 'conversation' }, orchestrator: { emergencyStop() { stops++; } },
       connect: (_, __, handlers) => { receive = data => handlers.message(JSON.stringify(data)); return { send() {}, close() {} }; } });
     voice.subscribe(e => events.push(e));
     await voice.start(owner);
@@ -358,7 +359,7 @@ test('parseUrl works without URL.parse (Node 22.0)', async () => {
 
 test('voice/start after a live options switch or a duplicate start restarts cleanly; safe 400 details', async t => {
   const { api, post, url, home } = await host(t);
-  await post('lock/acquire', owner);
+  await post('lock/acquire', conversation);
   await post('voice/start', owner); assert.equal(api.voice.status().state, 'listening');
   await post('voice/start', owner); assert.equal(api.voice.status().state, 'listening');
   await post('lock/options', { ...owner, speechOutputMode: 'realtime' });
@@ -380,7 +381,7 @@ test('aborted main turn stops MiMo narration and returns the dock to idle', { ti
   const { hooks, post, url, home } = await host(t, {}, { fetch: (_, req) => { bodies.push(JSON.parse(req.body)); return new Promise(() => {}); } });
   writeFileSync(join(home, 'voice-mode.settings.json'), JSON.stringify({ mimoApiKey: randomUUID() }));
   const reader = (await fetch(url + 'events?tabId=tab-A')).body.getReader();
-  await post('lock/acquire', owner);
+  await post('lock/acquire', conversation);
   const source = async function* () { yield { type: 'text-delta', text: '一。二' }; throw new Error('aborted'); };
   await assert.rejects(Array.fromAsync(hooks.get('llm/stream')(owner, source)), /aborted/);
   let wire = ''; const decoder = new TextDecoder();
@@ -401,6 +402,7 @@ test('qwen3.8 omits voice in muted-ear mode and maps legacy Cherry to Tina in re
   });
   const muted = make('mimo');
   await muted.start({ sessionId: 's1' });
+  assert.equal(sent[0].session.turn_detection.create_response, false);
   assert.equal('voice' in sent[0].session, false, 'muted-ear omits voice field');
   await muted.stop();
   sent.length = 0;
@@ -425,19 +427,21 @@ function loadClient({ AudioContext, fetch: fetchImpl, sessions } = {}) {
     close() { this.closed = true; }
   }
   const node = () => ({ connect() {}, disconnect() {} });
-  const track = { stop() {} };
+  const track = { stop() { media.stopped++; } };
+  media.stopped = 0;
+  const keys = {};
   const window = { crypto: { randomUUID: () => owner.tabId }, __ModuleLoader__: { load({ factory }) { plugin = factory(() => react); } } };
   runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), {
-    window, EventSource, AbortController, setTimeout, clearTimeout, atob, Promise, Uint8Array, Int16Array,
+    window: Object.assign(window, { addEventListener(name, fn) { keys[name] = fn; } }), EventSource, AbortController, setTimeout, clearTimeout, atob, Promise, Uint8Array, Int16Array, ArrayBuffer,
     AudioContext: AudioContext ?? class { resume() {} close() {} createMediaStreamSource() { return node(); } createScriptProcessor() { return node(); } },
     navigator: { mediaDevices: { getUserMedia() { media.opened++; return { getAudioTracks: () => [track], getTracks: () => [track] }; } } },
-    fetch: async (url, req) => { posts.push([url, JSON.parse(req.body ?? 'null')]); return fetchImpl ? fetchImpl(url, req) : Response.json({ ok: true }); },
+    fetch: async (url, req) => { posts.push([url, req.body instanceof ArrayBuffer ? req.body : JSON.parse(req.body ?? 'null')]); return fetchImpl ? fetchImpl(url, req) : Response.json({ ok: true }); },
   });
   let dict;
   plugin.apply({ effect: fn => fn(), locale: { register(_, d) { dict = d; }, bind: () => () => undefined }, sessions,
     slots: { inject: (_, fn) => fn(), register: (props, render) => slots.push({ ...props, render }) } });
   const button = (sessionId, extra = {}) => slots[2].render({ sessionId, ...extra });
-  return { slots, streams, effects, posts, media, dict, button, state: () => latest, stream: streams[0] };
+  return { slots, streams, effects, posts, media, keys, dict, button, state: () => latest, stream: streams[0] };
 }
 const clientLock = { locked: true, lockedAt: 1, sessionId: 'A', ownerTabId: owner.tabId, autoSend: true, routeMode: 'conversation', speechOutputMode: 'mimo' };
 
@@ -528,4 +532,440 @@ test('client autoSend false: quick utterances accumulate; drafts stash while awa
   assert.equal(drafts.length, 2, 'nothing written into conversation B');
   c.button('A', { inputActions: actions, useInput: fn => fn({ draft: 'one\ntwo' }) });
   assert.deepEqual(drafts.at(-1), 'one\ntwo\nthree');
+});
+
+// M2.6: exercise the actual host stream tap, HTTP routes and both socket adapters.
+function socketFixture(t, config = {}) {
+  const sent = [];
+  let receive;
+  const voice = new DashScopeRealtimeVoice({ ...fixture(t), config, connect: (_, __, handlers) => {
+    receive = data => handlers.message(JSON.stringify(data));
+    return { send: packet => sent.push(packet), close() {} };
+  } });
+  return { voice, sent, receive: data => receive(data),
+    ask: id => receive({ type: 'response.function_call_arguments.done', call_id: id, name: 'ask_main_brain', arguments: JSON.stringify({ request: '检查仓库' }) }) };
+}
+
+test('butler defaults: four tools, queued prompt, one bounded main reply and no MiMo', async t => {
+  const { voice, sent, ask } = socketFixture(t);
+  const prompts = []; let tts = 0;
+  const { hooks, post, api, home } = await host(t, { sessionController: { prompt: args => prompts.push(args) } },
+    { voice, fetch() { tts++; return response(); } });
+  writeFileSync(join(home, 'voice-mode.settings.json'), JSON.stringify({ mimoApiKey: randomUUID() }));
+  const { lock } = await post('lock/acquire', owner);
+  assert.equal(lock.paused, false); assert.equal(lock.inputMode, 'toggle'); assert.equal(lock.bargeInMode, 'auto');
+  await post('voice/start', owner);
+  const { session } = sent[0];
+  assert.deepEqual(session.modalities, ['text', 'audio']);
+  assert.deepEqual(session.turn_detection, { type: 'server_vad', silence_duration_ms: 1500, create_response: true, interrupt_response: true });
+  assert.deepEqual(session.tools.map(x => x.name), ['run_desktop_task', 'observe_desktop', 'stop_desktop_task', 'ask_main_brain']);
+  const hook = hooks.get('llm/stream');
+  const stream = (options, ...texts) => Array.fromAsync(hook(options, async function* () {
+    for (const text of texts) yield { type: 'text-delta', text };
+  }));
+  assert.deepEqual(await api.mainBrain.ask({ sessionId: 'B', request: 'wrong' }), { status: 'unavailable' });
+  assert.deepEqual(await api.mainBrain.ask({ sessionId: 'A', request: '  ' }), { status: 'unavailable' });
+  ask('one'); ask('one');
+  assert.equal(prompts.length, 1); assert.match(prompts[0].requestId, /^[\da-f-]{36}$/);
+  assert.deepEqual(prompts[0], { sessionId: 'A', requestId: prompts[0].requestId, mode: 'queue', content: [{ type: 'text', text: '检查仓库' }] });
+  await stream({ sessionId: 'B' }, 'other'); await stream({ ...owner, purpose: 'title' }, 'title');
+  await Array.fromAsync(hook(owner, async function* () {
+    yield { type: 'text-delta', text: '我先检查一下。' };
+    yield { type: 'tool-call' };
+  }));
+  assert.equal(sent.length, 1);
+  await stream(owner, '**已', '完成**。', 'x'.repeat(1500)); await tick();
+  assert.equal(sent[1].item.type, 'function_call_output'); assert.equal(sent[1].item.call_id, 'one');
+  assert.deepEqual(JSON.parse(sent[1].item.output), { status: 'done', reply: '已完成。' + 'x'.repeat(1196) });
+  assert.equal(sent[2].type, 'response.create'); assert.equal(tts, 0);
+  assert.deepEqual(voice.status().events.filter(e => e.type === 'action').map(e => e.text), ['main_brain: 已派发给主脑处理', 'main_brain: done']);
+  await post('lock/options', { ...owner, speechOutputMode: 'mimo' }); await post('voice/start', owner);
+  assert.deepEqual(sent.at(-1).session.modalities, ['text']); assert.equal(sent.at(-1).session.turn_detection.create_response, true);
+  await stream(owner, '一句。'); await tick(); assert.equal(tts, 1);
+});
+
+test('butler: hanging dispatch cannot trap cancel_tool, stop command, timeout, pause or exit', { timeout: 3000 }, async t => {
+  const { voice, sent, receive, ask } = socketFixture(t);
+  const { post, api } = await host(t, { sessionController: { prompt: () => new Promise(() => {}) } }, { voice, mainBrainTimeoutMs: 100 });
+  await post('lock/acquire', owner); await post('voice/start', owner);
+  for (const event of [{ type: 'cancel_tool', call_id: 'cancel' },
+    { type: 'conversation.item.input_audio_transcription.completed', transcript: '停', call_id: 'stop' }]) {
+    ask(event.call_id); receive(event); await tick();
+    assert.deepEqual(JSON.parse(sent.at(-2).item.output), { status: 'interrupted' });
+    assert.equal(sent.at(-2).item.call_id, event.call_id);
+  }
+  const run = () => api.mainBrain.ask({ sessionId: 'A', request: '检查' });
+  assert.deepEqual(await run(), { status: 'timeout' });
+  const paused = run(); await post('lock/pause', owner); assert.deepEqual(await paused, { status: 'interrupted' });
+  await post('lock/resume', owner);
+  const stopped = run(); await post('emergency-stop', {}); assert.deepEqual(await stopped, { status: 'interrupted' });
+});
+
+test('pause keeps exclusive binding and stops desktop and voice, resume only by owner', async t => {
+  const { post, api, actuator } = await host(t);
+  const { lock } = await post('lock/acquire', owner); await post('voice/start', owner);
+  await post('lock/pause', { tabId: 'other' }, 409);
+  const paused = await post('lock/pause', owner);
+  assert.deepEqual(paused.lock, { ...lock, paused: true }); assert.equal(actuator.stops, 1);
+  assert.equal(api.voice.status().state, 'idle');
+  await assert.rejects(api.runTask({ goal: 'blocked', ownerId: 'A' }), /paused/);
+  await post('lock/acquire', { sessionId: 'B', tabId: 'other' }, 409);
+  await post('voice/start', owner, 409); await post('voice/audio', { ...owner, audio: 'AAA=' }, 409);
+  await post('lock/resume', { tabId: 'other', force: true }, 409);
+  assert.deepEqual((await post('lock/resume', owner)).lock, lock);
+  await post('voice/start', owner); assert.equal(api.voice.status().state, 'listening');
+  const forced = await post('lock/pause', { tabId: 'other', force: true });
+  assert.equal(forced.lock.ownerTabId, null); assert.equal(forced.lock.paused, true);
+  await post('emergency-stop', {}); await post('lock/acquire', owner); await post('voice/start', owner);
+  assert.equal(api.voice.status().state, 'listening');
+});
+
+test('release always clears stopping even after thrown or indefinitely pending shutdown', { timeout: 5000 }, async () => {
+  for (const onStop of [() => { throw new Error('failed'); }, () => new Promise(() => {})]) {
+    const lock = new SessionLock({ onStop }); lock.acquire(owner);
+    const release = lock.release(owner); assert.equal(lock.acquire(owner).status, 409);
+    assert.equal((await release).ok, true); assert.equal(lock.acquire(owner).ok, true);
+  }
+});
+
+test('speech pacing config and hot lock overrides: validation, manual VAD, hold commit and clear', async t => {
+  const { voice, sent, receive } = socketFixture(t);
+  const { post } = await host(t, {}, { voice });
+  for (const patch of [{ silenceMs: 499 }, { silenceMs: 5001 }, { silenceMs: 500.5 }, { inputMode: 'auto' }, { bargeInMode: 'hold' }]) {
+    await post('config', { voice: patch }, 400);
+  }
+  await post('config', { voice: { silenceMs: 5000, bargeInMode: 'manual', inputMode: 'toggle' } });
+  await post('lock/acquire', owner); await post('voice/start', owner);
+  assert.equal(sent[0].session.turn_detection.silence_duration_ms, 5000);
+  assert.equal(sent[0].session.turn_detection.interrupt_response, false);
+  receive({ type: 'input_audio_buffer.speech_started' }); assert.ok(!voice.status().events.some(e => e.type === 'barge_in'));
+  await post('voice/commit', owner, 409);
+  await post('lock/options', { ...owner, silenceMs: 0 }, 400);
+  await post('lock/options', { ...owner, silenceMs: 500, inputMode: 'hold', bargeInMode: 'auto' });
+  await post('voice/start', owner); assert.equal(sent.at(-1).session.turn_detection, null);
+  await post('voice/clear', { tabId: 'other' }, 409);
+  await post('voice/clear', owner); await post('voice/commit', owner);
+  assert.deepEqual(sent.slice(-3).map(x => x.type), ['input_audio_buffer.clear', 'input_audio_buffer.commit', 'response.create']);
+  await post('lock/options', conversation); await post('voice/start', owner); await post('voice/commit', owner);
+  assert.equal(sent.at(-1).type, 'input_audio_buffer.commit');
+});
+
+test('Gemini butler: tool round trip, toggle pacing and cancellable hold boundaries', async t => {
+  const { voice, sent, receive } = socketFixture(t, { kind: 'gemini-live' });
+  voice.setMainBrain({ ask: async ({ request }) => ({ status: 'done', reply: request }) });
+  await voice.start({ ...owner, silenceMs: 2500, speechOutputMode: 'mimo' });
+  assert.deepEqual(sent[0].setup.generationConfig.responseModalities, ['TEXT']);
+  assert.equal(sent[0].setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 2500);
+  assert.equal(sent[0].setup.tools[0].functionDeclarations[3].name, 'ask_main_brain');
+  receive({ setupComplete: {} }); receive({ toolCall: { functionCalls: [{ id: 'one', name: 'ask_main_brain', args: { request: '检查' } }] } });
+  await tick(); assert.deepEqual(sent.at(-1).toolResponse.functionResponses[0].response, { status: 'done', reply: '检查' });
+  await voice.stop(); await voice.start({ ...owner, inputMode: 'hold', bargeInMode: 'manual' });
+  assert.deepEqual(sent.at(-1).setup.realtimeInputConfig, { automaticActivityDetection: { disabled: true }, activityHandling: 'NO_INTERRUPTION' });
+  receive({ setupComplete: {} }); voice.audio('AAA='); voice.clear(); assert.ok(sent.at(-1).setup);
+  voice.audio('AQI='); voice.commit(); assert.deepEqual(sent.slice(-3).map(x => x.realtimeInput), [
+    { activityStart: {} }, { audio: { mimeType: 'audio/pcm;rate=16000', data: 'AQI=' } }, { activityEnd: {} },
+  ]); await voice.stop();
+});
+
+test('client: pause retains Dock, owner resumes once, exit unlocks, settings expose pacing', async () => {
+  const c = loadClient(); c.stream.onopen();
+  const dock = () => c.slots[3].render({ sessionId: 'A' });
+  const controls = () => dock().children[1].children.filter(x => x?.type === 'button');
+  const lock = { ...clientLock, paused: false, inputMode: 'toggle', bargeInMode: 'auto', silenceMs: 1500 };
+  c.stream.send('lock', lock); await tick();
+  assert.equal(c.button('A').children.filter(x => x?.type === 'button').length, 1);
+  assert.equal(controls()[0].children[0], '暂停'); assert.equal(controls()[1].children[0], '退出控屏');
+  await controls()[0].props.onClick(); assert.match(c.posts.at(-1)[0], /lock\/pause/);
+  c.stream.send('lock', { ...lock, paused: true }); assert.equal(c.media.stopped, 1);
+  assert.equal(dock().children[1].children[0].children[0], '已暂停（点恢复继续）');
+  assert.equal(controls()[0].children[0], '恢复'); assert.equal(c.button('A').children[0].children[0], '已暂停 · 点恢复');
+  await controls()[0].props.onClick(); assert.match(c.posts.at(-1)[0], /lock\/resume/);
+  c.stream.send('lock', lock); c.stream.send('lock', lock); await tick();
+  assert.equal(c.media.opened, 2); assert.equal(c.posts.filter(([url]) => url.includes('voice/start')).length, 2);
+  await controls()[1].props.onClick(); assert.match(c.posts.at(-1)[0], /emergency-stop/);
+  c.stream.send('lock', { locked: false }); assert.equal(dock(), null);
+  assert.equal(c.button('A').children[0].children[0], 'Skywing');
+  const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+  for (const key of ['inputMode', 'bargeInMode', 'silenceMs']) assert.ok(source.includes(`field('${key}', 'voice', '${key}'`));
+  assert.match(c.dict.zh.silenceHint, /1500ms 默认.*2500ms 慢思考.*4000ms 长停顿/);
+});
+
+test('client: hold gates PCM, serializes commit, Esc clears, Ctrl combinations never send, manual skips playback', async () => {
+  let processor, playing;
+  const node = () => ({ connect() {}, disconnect() {} });
+  class AudioContext {
+    sampleRate = 16000; currentTime = 0;
+    createMediaStreamSource() { return node(); }
+    createScriptProcessor() { return processor = node(); }
+    decodeAudioData() { return Promise.resolve({ duration: 1 }); }
+    createBufferSource() { return playing = { connect() {}, start() {}, stop() {} }; }
+  }
+  const c = loadClient({ AudioContext }); c.stream.onopen();
+  const lock = { ...clientLock, inputMode: 'hold', bargeInMode: 'manual' };
+  c.stream.send('lock', lock); await tick();
+  const pcm = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => [.25, .5] } });
+  const button = c.slots[3].render({ sessionId: 'A' }).children[2].children.find(x => x?.type === 'button');
+  assert.equal(button.children[0], '按住说话 (或长按 Ctrl)');
+  const down = () => button.props.onPointerDown({ button: 0, currentTarget: {} });
+  const paths = () => c.posts.map(([p]) => p.split('voice/')[1].split('?')[0]);
+  pcm(); assert.deepEqual(paths(), ['start']);
+  down(); pcm(); pcm(); button.props.onPointerUp(); pcm(); await tick();
+  assert.deepEqual(paths(), ['start', 'audio', 'audio', 'commit']);
+  down(); pcm(); c.keys.keydown({ key: 'Escape' }); button.props.onPointerUp(); await tick();
+  assert.deepEqual(paths().slice(-2), ['audio', 'clear']);
+  c.keys.keydown({ key: 'Control' }); c.keys.keydown({ key: 'c' }); c.keys.keyup({ key: 'Control' }); pcm();
+  assert.equal(paths().length, 6);
+  c.keys.keydown({ key: 'Control' }); await delay(230); pcm(); c.keys.keyup({ key: 'Control' }); await tick();
+  assert.deepEqual(paths().slice(-2), ['audio', 'commit']);
+  c.stream.send('lock', { ...lock, inputMode: 'toggle' }); await tick();
+  c.stream.send('tts_audio', { data: wav, caption: '听' }); await tick();
+  pcm(); assert.equal(paths().at(-1), 'start'); playing.onended(); pcm(); assert.equal(paths().at(-1), 'audio');
+});
+
+test('client dispatch fallback always queues only for the owning active butler lease', async () => {
+  const submitted = [];
+  const c = loadClient({ sessions: { binding: id => ({ session: { running: true, prompt: (parts, mode) => submitted.push([id, parts[0].text, mode]) } }) } });
+  c.stream.onopen(); c.stream.send('lock', { ...clientLock, routeMode: 'realtime_butler' });
+  for (const lockedAt of [2, 1]) c.stream.send('main_brain_dispatch', { lockedAt, request: 'check', sessionId: 'A' });
+  await tick(); assert.deepEqual(submitted, [['A', 'check', 'queue']]);
+});
+
+test('exit detaches an unresolved voice dial; late resolution cannot close the new socket', { timeout: 3000 }, async t => {
+  const dial = Promise.withResolvers(), started = Promise.withResolvers();
+  let first = true, closed = 0;
+  const voice = new DashScopeRealtimeVoice({ ...fixture(t), connect() {
+    if (first) { first = false; started.resolve(); return dial.promise; }
+    return { send() {}, close() { closed++; } };
+  } });
+  const { post } = await host(t, {}, { voice });
+  await post('lock/acquire', owner);
+  const old = post('voice/start', owner, 400); await started.promise;
+  await post('emergency-stop', {}); await post('lock/acquire', owner); await post('voice/start', owner);
+  dial.resolve({ send() {}, close() {} }); await old;
+  assert.equal(closed, 0); assert.equal(voice.status().state, 'listening');
+});
+
+test('host butler fallback uses owner SSE only and returns unavailable without a dispatcher', { timeout: 3000 }, async t => {
+  const { post, hooks, api, url } = await host(t);
+  await post('lock/acquire', owner);
+  const ask = () => api.mainBrain.ask({ sessionId: 'A', request: '检查文件' });
+  assert.deepEqual(await ask(), { status: 'unavailable' });
+  const reader = (await fetch(url + 'events?tabId=tab-A')).body.getReader();
+  const pending = ask();
+  let wire = ''; const decoder = new TextDecoder();
+  while (!wire.includes('event: main_brain_dispatch')) wire += decoder.decode((await reader.read()).value, { stream: true });
+  assert.match(wire, /检查文件/);
+  await Array.fromAsync(hooks.get('llm/stream')(owner, async function* () { yield { type: 'text-delta', text: '完成' }; }));
+  assert.deepEqual(await pending, { status: 'done', reply: '完成' }); await reader.cancel();
+});
+
+// ---- M2.6 Audit #1 regressions ----
+
+test('finishKind normalizes DSH finish chunks, string reasons and legacy finishReason', async () => {
+  const { finishKind, incompleteFinish } = await import('../lib/web-api.js');
+  assert.equal(finishKind({ type: 'finish', reason: { kind: 'aborted', failure: {} } }), 'aborted');
+  assert.equal(finishKind({ type: 'finish', reason: 'tool-calls' }), 'tool-calls');
+  assert.equal(finishKind({ type: 'text-delta', finishReason: 'tool-calls' }), 'tool-calls');
+  assert.equal(finishKind({ type: 'text-delta', text: 'x' }), undefined);
+  assert.equal(finishKind(null), undefined);
+  for (const kind of ['aborted', 'error']) assert.equal(incompleteFinish({ type: 'finish', reason: { kind } }), true);
+  for (const kind of ['stop', 'tool-calls', 'max-tokens']) assert.equal(incompleteFinish({ type: 'finish', reason: { kind } }), false);
+});
+
+test('DSH finish chunks: aborted interrupts the butler, tool-calls waits for the final reply', { timeout: 5000 }, async t => {
+  const { voice, sent, ask } = socketFixture(t);
+  const { hooks, post } = await host(t, { sessionController: { prompt: () => {} } }, { voice });
+  await post('lock/acquire', owner); await post('voice/start', owner);
+  const run = (...chunks) => Array.fromAsync(hooks.get('llm/stream')(owner, async function* () { yield* chunks; }));
+  const output = () => JSON.parse(sent.at(-2).item.output);
+  for (const reason of [{ kind: 'aborted', failure: { message: 'user' } }, 'aborted', { kind: 'error', failure: {} }]) {
+    const id = 'abort-' + sent.length; ask(id);
+    await run({ type: 'text-delta', text: '我正在改' }, { type: 'finish', reason }); await tick();
+    assert.equal(sent.at(-2).item.call_id, id); assert.deepEqual(output(), { status: 'interrupted' });
+  }
+  for (const reason of [{ kind: 'tool-calls' }, 'tool-calls']) {
+    const id = 'tools-' + sent.length, before = sent.length; ask(id);
+    await run({ type: 'text-delta', text: '我先看看文件。' }, { type: 'finish', reason }); await tick();
+    assert.equal(sent.length, before, 'a tool step never answers the butler');
+    await run({ type: 'text-delta', text: '已修好。' }, { type: 'finish', reason: { kind: 'stop' } }); await tick();
+    assert.equal(sent.at(-2).item.call_id, id); assert.deepEqual(output(), { status: 'done', reply: '已修好。' });
+  }
+});
+
+test('DSH aborted finish chunk stops MiMo narration without flushing the unfinished tail', { timeout: 5000 }, async t => {
+  for (const reason of [{ kind: 'aborted', failure: {} }, 'aborted']) {
+    const bodies = [];
+    const { hooks, post, url, home } = await host(t, {}, { fetch: (_, req) => { bodies.push(JSON.parse(req.body)); return new Promise(() => {}); } });
+    writeFileSync(join(home, 'voice-mode.settings.json'), JSON.stringify({ mimoApiKey: randomUUID() }));
+    const reader = (await fetch(url + 'events?tabId=tab-A')).body.getReader();
+    await post('lock/acquire', conversation);
+    const chunks = await Array.fromAsync(hooks.get('llm/stream')(owner, async function* () {
+      yield { type: 'text-delta', text: '一。二' }; yield { type: 'finish', reason };
+    }));
+    assert.equal(chunks.length, 2, 'the tap stays transparent');
+    let wire = ''; const decoder = new TextDecoder();
+    while (!/"state":"idle"/.test(wire.split('event: main_turn').slice(1).join(''))) wire += decoder.decode((await reader.read()).value, { stream: true });
+    await tick();
+    assert.ok(bodies.every(b => !b.messages[0].content.includes('二')), 'unfinished tail is never synthesized');
+    await reader.cancel();
+  }
+});
+
+test('ambient speech_started mutes playback but never aborts ask_main_brain; stop, pause and exit still do', { timeout: 5000 }, async t => {
+  const { voice, sent, receive, ask } = socketFixture(t);
+  let prompts = 0;
+  const { post } = await host(t, { sessionController: { prompt: () => { prompts++; } } }, { voice });
+  await post('lock/acquire', owner); await post('voice/start', owner);
+  const deltas = []; voice.subscribe(e => { if (e.type === 'audio_delta') deltas.push(e); });
+  ask('long'); await tick(); const before = sent.length;
+  receive({ type: 'response.created', response: { id: 'r1' } });
+  receive({ type: 'input_audio_buffer.speech_started' });
+  receive({ type: 'response.audio.delta', response_id: 'r1', delta: 'AAA=' }); await tick();
+  assert.equal(deltas.length, 0, 'the interrupted reply is muted');
+  assert.ok(voice.status().events.some(e => e.type === 'barge_in'));
+  assert.equal(voice.status().state, 'executing', 'main brain still working');
+  assert.equal(sent.length, before, 'no interrupted result was sent');
+  receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: '顺便看看测试' }); await tick();
+  assert.equal(sent.length, before, 'a casual follow-up does not cancel it either');
+  receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: '停止' }); await tick();
+  assert.equal(sent.at(-2).item.call_id, 'long'); assert.deepEqual(JSON.parse(sent.at(-2).item.output), { status: 'interrupted' });
+  // Pause and exit tear down the voice session, which releases the main-brain waiter.
+  for (const teardown of [async () => { await post('lock/pause', owner); await post('lock/resume', owner); },
+    async () => { await post('emergency-stop', {}); await post('lock/acquire', owner); }]) {
+    await post('voice/start', owner); ask('t' + prompts); await tick(); const n = prompts;
+    await teardown(); await post('voice/start', owner);
+    ask('again' + n); await tick();
+    assert.equal(prompts, n + 1, 'the previous waiter was released, so a new ask dispatches');
+  }
+});
+
+test('client: manual barge-in + hold-to-talk flushes playback and records immediately', async () => {
+  let processor, source;
+  const node = () => ({ connect() {}, disconnect() {} });
+  class AudioContext {
+    sampleRate = 16000; currentTime = 0;
+    createMediaStreamSource() { return node(); }
+    createScriptProcessor() { return processor = node(); }
+    decodeAudioData() { return Promise.resolve({ duration: 1 }); }
+    createBufferSource() { return source = { connect() {}, start() {}, stop() { this.stopped = true; } }; }
+  }
+  const c = loadClient({ AudioContext }); c.stream.onopen();
+  const lock = { ...clientLock, inputMode: 'hold', bargeInMode: 'manual' };
+  c.stream.send('lock', lock); await tick();
+  const dock = () => c.slots[3].render({ sessionId: 'A' });
+  dock();
+  const pcm = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => [.25, .5] } });
+  const paths = () => c.posts.map(([p]) => p.split('voice/')[1]?.split('?')[0]).filter(Boolean);
+  c.stream.send('tts_audio', { data: wav, caption: '播报' }); await tick(); await tick();
+  assert.equal(c.state().playing, true);
+  const first = source;
+  const button = dock().children[2].children.find(x => x?.type === 'button');
+  button.props.onPointerDown({ button: 0, currentTarget: {} });
+  assert.equal(first.stopped, true, 'holding stops playback'); assert.equal(c.state().playing, false);
+  pcm(); assert.deepEqual(paths(), ['start', 'audio']);
+  c.stream.send('tts_audio', { data: wav, caption: '迟到的' }); await tick(); await tick();
+  pcm(); assert.deepEqual(paths(), ['start', 'audio', 'audio'], 'a late chunk cannot silence the mic mid-hold');
+  button.props.onPointerUp(); await tick();
+  assert.equal(paths().at(-1), 'commit');
+  // Ctrl hold behaves the same way.
+  c.stream.send('tts_audio', { data: wav, caption: '再播' }); await tick(); await tick();
+  c.keys.keydown({ key: 'Control' }); await delay(230);
+  assert.equal(c.state().playing, false); pcm(); c.keys.keyup({ key: 'Control' }); await tick();
+  assert.deepEqual(paths().slice(-2), ['audio', 'commit']);
+});
+
+test('client: Ctrl+wheel and Ctrl+click cancel a Ctrl hold instead of sending a turn', async () => {
+  let processor;
+  const node = () => ({ connect() {}, disconnect() {} });
+  class AudioContext { sampleRate = 16000; createMediaStreamSource() { return node(); } createScriptProcessor() { return processor = node(); } }
+  const c = loadClient({ AudioContext }); c.stream.onopen();
+  c.stream.send('lock', { ...clientLock, inputMode: 'hold', bargeInMode: 'auto' }); await tick();
+  const pcm = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => [.25, .5] } });
+  const paths = () => c.posts.map(([p]) => p.split('voice/')[1]?.split('?')[0]).filter(Boolean);
+  c.keys.keydown({ key: 'Control' }); await delay(230); pcm();
+  c.keys.wheel({ ctrlKey: true }); c.keys.keyup({ key: 'Control' }); await tick();
+  assert.deepEqual(paths(), ['start', 'audio', 'clear']);
+  c.keys.keydown({ key: 'Control' }); c.keys.pointerdown({ ctrlKey: true }); await delay(230); pcm();
+  c.keys.keyup({ key: 'Control' }); await tick();
+  assert.deepEqual(paths(), ['start', 'audio', 'clear'], 'a pending Ctrl hold never starts');
+  c.keys.wheel({ ctrlKey: false }); assert.equal(paths().length, 3);
+});
+
+test('client: voice failure message survives a 409 from voice/stop teardown', async () => {
+  const c = loadClient({ fetch: async url => /voice\/start/.test(url)
+    ? Response.json({ ok: false, error: 'Voice credential missing or invalid' }, { status: 400 })
+    : /voice\/stop/.test(url) ? Response.json({ ok: false, code: 'locked_by_other' }, { status: 409 }) : Response.json({ ok: true }) });
+  c.stream.onopen(); c.slots[3].render({ sessionId: 'A' });
+  c.stream.send('lock', clientLock);
+  for (let i = 0; i < 10 && !c.posts.some(([u]) => /voice\/stop/.test(u)); i++) await tick();
+  await delay(10);
+  assert.ok(c.posts.some(([u]) => /voice\/stop/.test(u)));
+  assert.match(c.state().error, /麦克风或实时连接失败.*Voice credential missing or invalid/);
+  assert.doesNotMatch(c.state().error, /另一对话/);
+});
+
+test('client: main_brain_dispatch without a session binding reports a clean error', async () => {
+  const c = loadClient({ sessions: { binding: () => undefined } });
+  c.stream.onopen(); c.slots[3].render({ sessionId: 'A' });
+  c.stream.send('lock', { ...clientLock, routeMode: 'realtime_butler', speechOutputMode: 'realtime' }); await tick();
+  c.stream.send('main_brain_dispatch', { lockedAt: 1, request: 'check', sessionId: 'A' }); await tick(); await tick();
+  assert.match(c.state().error, /未能发送到控屏对话/); assert.doesNotMatch(c.state().error, /undefined|TypeError/);
+});
+
+test('client: a failed pause request reopens the microphone it closed', async () => {
+  const c = loadClient({ fetch: async url => /lock\/pause/.test(url) ? new Response('{}', { status: 500 }) : Response.json({ ok: true }) });
+  c.stream.onopen();
+  c.stream.send('lock', { ...clientLock, routeMode: 'realtime_butler', speechOutputMode: 'realtime' }); await tick(); await tick();
+  assert.equal(c.media.opened, 1);
+  const row = c.slots[3].render({ sessionId: 'A' }).children[1];
+  row.children.find(x => x?.type === 'button' && x.children[0] === '暂停').props.onClick();
+  for (let i = 0; i < 10 && c.media.opened < 2; i++) await tick();
+  assert.equal(c.media.opened, 2); assert.match(c.state().error, /HTTP 500/);
+});
+
+test('voice/test handshake: works unlocked, paused or by the owner; refused only for an active other tab', async t => {
+  let dials = 0;
+  const voice = new DashScopeRealtimeVoice({ ...fixture(t), connect: () => { dials++; return { send() {}, close() {} }; } });
+  const { post } = await host(t, {}, { voice });
+  const other = { tabId: 'tab-B' };
+  await post('voice/test', other);
+  await post('lock/acquire', owner);
+  await post('voice/test', other, 409); await post('voice/test', {}, 409);
+  await post('voice/test', owner);
+  await post('lock/pause', owner);
+  await post('voice/test', other); await post('voice/test', owner);
+  await post('voice/start', owner, 409);
+  await post('lock/resume', owner); await post('voice/test', other, 409);
+  await post('lock/release', owner); await post('voice/test', other);
+  assert.equal(dials, 5);
+});
+
+test('legacy M2 config.json (voice: Tina, no pacing or route fields) defaults to butler/realtime/1500/toggle/auto', async t => {
+  const { post, home, api } = await host(t);
+  mkdirSync(join(home, 'skywing'), { recursive: true });
+  writeFileSync(join(home, 'skywing', 'config.json'), JSON.stringify({ enabled: true, voice: { enabled: true, kind: 'dashscope-qwen-omni-realtime',
+    model: 'qwen3.8-omni-flash-realtime', region: 'beijing', voice: 'Tina', audioOnly: true } }));
+  const voice = api.getConfig().voice;
+  assert.deepEqual({ routeMode: voice.routeMode, speechOutputMode: voice.speechOutputMode, silenceMs: voice.silenceMs, inputMode: voice.inputMode,
+    bargeInMode: voice.bargeInMode, autoSend: voice.autoSend, voice: voice.voice }, { routeMode: 'realtime_butler', speechOutputMode: 'realtime',
+    silenceMs: 1500, inputMode: 'toggle', bargeInMode: 'auto', autoSend: true, voice: 'Tina' });
+  const { lock } = await post('lock/acquire', owner);
+  assert.deepEqual({ routeMode: lock.routeMode, speechOutputMode: lock.speechOutputMode, silenceMs: lock.silenceMs, inputMode: lock.inputMode,
+    bargeInMode: lock.bargeInMode, autoSend: lock.autoSend }, { routeMode: 'realtime_butler', speechOutputMode: 'realtime', silenceMs: 1500,
+    inputMode: 'toggle', bargeInMode: 'auto', autoSend: true });
+});
+
+test('SessionLock: a repeated pause is idempotent and cannot break a resume waiting on the halt', { timeout: 5000 }, async () => {
+  const stop = Promise.withResolvers(); let stops = 0;
+  const lock = new SessionLock({ onStop: () => { stops++; return stop.promise; } });
+  lock.acquire(owner);
+  const first = lock.pause(owner);
+  const paused = lock.status();
+  const resumed = lock.resume(owner);
+  const again = lock.pause(owner);
+  assert.equal(lock.status(), paused, 'no republish while already paused');
+  stop.resolve();
+  assert.equal((await first).ok, true); assert.equal((await again).ok, true);
+  const result = await resumed;
+  assert.equal(result.ok, true); assert.equal(lock.status().paused, false); assert.equal(stops, 1);
 });

@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useEffect, useState, useRef } = require('react');
     const NS = 'dsh-skywing', API = '/skywing/api/';
     const zh = {
-      routeMode: '默认路由', speechOutputMode: '默认播报嘴', autoSend: '自动发送', mimoVoice: 'MiMo 音色', mimoBaseUrl: 'MiMo 接口地址', mimoModel: 'MiMo 模型',
+      inputMode: '说话方式', bargeInMode: '打断方式', silenceMs: '思考停顿静音时长 (ms)', silenceHint: '1500ms 默认 / 2500ms 慢思考 / 4000ms 长停顿', routeMode: '默认路由', speechOutputMode: '默认播报嘴', autoSend: '自动发送', mimoVoice: 'MiMo 音色', mimoBaseUrl: 'MiMo 接口地址', mimoModel: 'MiMo 模型',
       nav: 'Skywing 控屏与语音', desktop: '小脑与控屏设置', voice: '实时语音控屏', status: '运行状态与诊断',
       help: '配置指南', help1: '先选择 DSH 渠道（chatgpt、codex-link、antigravity、qianwen 等），再选支持视觉的模型。列表缺失时可手填 ID。',
       help2: '百炼：选北京或新加坡，填写对应 API Key。3.8 需要工作空间 ID，可自动检测；3.5 Flash 无需填写。',
@@ -18,13 +18,13 @@ window.__ModuleLoader__.load({
       keyDashscope: '阿里云百炼 API Key（独立保存，不影响 Gemini）', keyGemini: 'Google Gemini API Key（独立保存，不影响百炼）',
       credDashscope: '百炼 Key', credGemini: 'Gemini Key',
       start: '开启实时语音控屏', stop: '停止语音', emergency: '一键急停',
-      privacy: '开启后会发送麦克风音频、任务结果与所请求的窗口标签给语音服务。控屏小脑另行接收截图。',
+      privacy: '开启后会发送麦克风音频、任务结果（包括委托主脑的回复摘要）与所请求的窗口标签给语音服务。控屏小脑另行接收截图。',
       mutex: '桌面锁', busy: '使用中', idle: '空闲', running: '已启动', off: '未启动', on: '已启用', unsupported: '不可用', test: '测试连接（仅握手）',
       connecting: '连接中', listening: '聆听中', speaking: '播报中', executing: '执行中', failure: '连接异常', send: '发送文字', user: '我', assistant: '助手', action: '动作',
       dirty: '请先保存改动', stopped: '已发送急停', retry: '重新读取',
     };
     const en = {
-      routeMode: 'Default route', speechOutputMode: 'Default speech output', autoSend: 'Auto send', mimoVoice: 'MiMo voice', mimoBaseUrl: 'MiMo base URL', mimoModel: 'MiMo model',
+      inputMode: 'Input mode', bargeInMode: 'Interruption mode', silenceMs: 'Silence duration (ms)', silenceHint: '1500ms default / 2500ms thinking / 4000ms long pause', routeMode: 'Default route', speechOutputMode: 'Default speech output', autoSend: 'Auto send', mimoVoice: 'MiMo voice', mimoBaseUrl: 'MiMo base URL', mimoModel: 'MiMo model',
       nav: 'Skywing Control', desktop: 'Sub-brain & desktop', voice: 'Realtime voice', status: 'Diagnostics',
       help: 'Setup guide', help1: 'Choose a DSH provider (chatgpt, codex-link, antigravity, qianwen) and a vision model, or enter IDs manually.',
       help2: 'DashScope: select Beijing or Singapore and use the matching API key. 3.8 needs a workspace ID (auto-detection supported); 3.5 Flash does not.',
@@ -38,7 +38,7 @@ window.__ModuleLoader__.load({
       keyDashscope: 'DashScope API key (stored separately from Gemini)', keyGemini: 'Gemini API key (stored separately from DashScope)',
       credDashscope: 'DashScope key', credGemini: 'Gemini key',
       start: 'Start voice control', stop: 'Stop voice', emergency: 'Emergency stop',
-      privacy: 'Voice sends microphone audio, task results and requested window labels to the voice service. The desktop model separately receives screenshots.',
+      privacy: 'Voice sends microphone audio, task results (including delegated reply summaries) and requested window labels to the voice service. The desktop model separately receives screenshots.',
       mutex: 'Desktop lock', busy: 'Busy', idle: 'Idle', running: 'Running', off: 'Inactive', on: 'Enabled', unsupported: 'Unavailable', test: 'Test connection (handshake only)',
       connecting: 'Connecting', listening: 'Listening', speaking: 'Speaking', executing: 'Executing', failure: 'Connection error', send: 'Send text', user: 'You', assistant: 'Assistant', action: 'Action',
       dirty: 'Save changes first', stopped: 'Emergency stop sent', retry: 'Reload',
@@ -90,20 +90,30 @@ window.__ModuleLoader__.load({
 
     // One ordered upload at a time. Bound the queue so slow connections cannot replay stale commands.
     // The AudioContext is shared for the tab lifetime so a gesture-unlocked context survives lease changes.
-    function media(lease, onError, playing, ctx) {
+    function media(lease, onError, playing, ctx, canRecord) {
       const active = new Set(), controller = new AbortController();
       const queue = [];
       let playback = Promise.resolve(), epoch = 0, stream, node, source, next = 0, uploading = false, closed = false, phase = 0, sum = 0, count = 0;
       async function pump() {
         if (uploading) return;
         uploading = true;
-        try { while (!closed && queue.length) await api('voice/audio' + lease, queue.shift(), controller.signal); }
+        try {
+          while (!closed && queue.length) {
+            const item = queue.shift();
+            await api('voice/' + item.path + lease, item.body, controller.signal);
+          }
+        }
         catch { if (!closed) onError(); } finally { uploading = false; }
       }
       function flush() { epoch++; playback = Promise.resolve(); playing(false); for (const n of active) n.stop(); active.clear(); next = 0; }
       function stopTracks() { stream?.getTracks().forEach(track => track.stop()); }
       return {
         flush,
+        endHold(cancel) {
+          phase = sum = count = 0;
+          queue.push({ path: cancel ? 'clear' : 'commit', body: {} });
+          void pump();
+        },
         async acquire() {
           await resume(ctx);
           stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
@@ -114,7 +124,7 @@ window.__ModuleLoader__.load({
           source = ctx.createMediaStreamSource(stream);
           node = ctx.createScriptProcessor(4096, 1, 1);
           node.onaudioprocess = event => {
-            if (closed) return;
+            if (closed || !canRecord()) return;
             const input = event.inputBuffer.getChannelData(0), out = [];
             for (const sample of input) {
               sum += sample; count++; phase += 16000;
@@ -125,7 +135,7 @@ window.__ModuleLoader__.load({
               if (phase < 16000) sum = count = 0;
             }
             if (queue.length >= 12) return onError();
-            queue.push(new Int16Array(out).buffer); pump();
+            queue.push({ path: 'audio', body: new Int16Array(out).buffer }); void pump();
           };
           source.connect(node); node.connect(ctx.destination);
         },
@@ -147,7 +157,7 @@ window.__ModuleLoader__.load({
             if (closed || epoch !== token) return;
             const n = ctx.createBufferSource(); n.buffer = buffer; n.connect(ctx.destination);
             active.add(n); playing(true);
-            n.onended = () => { active.delete(n); if (!active.size) playing(false); };
+            n.onended = () => { active.delete(n); if (!closed && epoch === token && !active.size) playing(false); };
             next = Math.max(next, ctx.currentTime + .015); n.start(next); next += buffer.duration;
           }).catch(() => { if (!closed && epoch === token) playing(false); });
         },
@@ -159,7 +169,9 @@ window.__ModuleLoader__.load({
     const query = '?tabId=' + TAB_ID;
     const lease = lock => query + '&lease=' + lock.lockedAt;
     const owns = lock => lock.locked && lock.ownerTabId === TAB_ID;
-    const routes = [{ id: 'conversation', name: '对话+控屏' }, { id: 'direct_subbrain', name: '极速纯控屏' }, { id: 'escort_only', name: '0费护航' }];
+    const routes = [{ id: 'realtime_butler', name: '实时管家 (0.3s秒回)' }, { id: 'conversation', name: '对话+控屏 (主脑前台)' }, { id: 'direct_subbrain', name: '极速纯控屏' }, { id: 'escort_only', name: '0费护航' }];
+    const inputs = [{ id: 'toggle', name: '自由说 · 停顿发送' }, { id: 'hold', name: '按住说话 · 松手才发' }];
+    const interruptions = [{ id: 'auto', name: '自动发声打断' }, { id: 'manual', name: '手动打断' }];
     const mouths = [{ id: 'mimo', name: '小米 MiMo (免费)' }, { id: 'mute', name: '静音省钱' }, { id: 'realtime', name: 'Realtime 原生' }];
 
     // Only the plugin lifetime owns the SSE stream and microphone. React views are subscribers.
@@ -180,7 +192,55 @@ window.__ModuleLoader__.load({
         }
         update({ error: '请从会话列表打开控屏对话' });
       }
-      function closeMic() { const old = mic; mic = undefined; old?.close(); }
+      let holding, ctrlTimer, recorded = false;
+      function closeMic() {
+        clearTimeout(ctrlTimer); ctrlTimer = undefined;
+        holding = undefined;
+        if (snapshot.holding) update({ holding: false });
+        const old = mic; mic = undefined; old?.close();
+      }
+      function canRecord() {
+        const { lock, playing } = snapshot;
+        if (lock.paused || !owns(lock)) return false;
+        if (lock.inputMode !== 'hold') return !(playing && lock.bargeInMode === 'manual');
+        // Holding is itself the manual interruption: a late audio chunk from the reply the user
+        // just cut off must not silence the microphone mid-hold.
+        if (!holding) return false;
+        recorded = true;
+        return true;
+      }
+      function beginHold(source) {
+        const { lock } = snapshot;
+        if (!mic || holding || !owns(lock) || lock.paused || lock.inputMode !== 'hold' || lock.routeMode === 'escort_only') return;
+        unlockAudio();
+        // Pressing to talk is an explicit interruption in both barge-in modes. Without this flush a
+        // manual-mode user could not speak until playback ended.
+        mic.flush();
+        holding = source; recorded = false;
+        update({ holding: true });
+      }
+      function endHold(source, cancel = false) {
+        if (!holding || holding !== source) return;
+        holding = undefined;
+        update({ holding: false });
+        mic?.endHold(cancel || !recorded);
+      }
+      function cancelKey() {
+        clearTimeout(ctrlTimer); ctrlTimer = undefined;
+        endHold('ctrl', true);
+      }
+      function cancelHold() { cancelKey(); endHold('pointer', true); }
+      function keyDown(e) {
+        if (e.key === 'Escape') return cancelHold();
+        if (e.key !== 'Control' || e.altKey || e.metaKey || e.shiftKey) return cancelKey();
+        if (e.repeat || ctrlTimer || snapshot.lock.inputMode !== 'hold' || !owns(snapshot.lock) || snapshot.lock.paused) return;
+        ctrlTimer = setTimeout(() => { ctrlTimer = undefined; beginHold('ctrl'); }, 200);
+      }
+      function keyUp(e) {
+        if (e.key !== 'Control') return;
+        clearTimeout(ctrlTimer); ctrlTimer = undefined;
+        endHold('ctrl');
+      }
       function failed(e) { update({ error: reason(e, 'Skywing 操作失败，请检查连接和配置。') }); }
       function sound() {
         if (!audio || audio.state === 'closed') audio = new AudioContext();
@@ -201,16 +261,30 @@ window.__ModuleLoader__.load({
         closeMic();
         return api(emergency ? 'emergency-stop' : 'lock/release' + lease(lock), {}).catch(failed);
       }
+      async function togglePause() {
+        const { lock } = snapshot;
+        if (lock.paused) unlockAudio(); else closeMic();
+        try {
+          const result = await api((lock.paused ? 'lock/resume' : 'lock/pause') + lease(lock), {});
+          if (snapshot.lock === lock && result.lock) bind(result.lock);
+        } catch (e) {
+          failed(e);
+          // A failed pause must not leave an active lease deaf: reopen the microphone we closed.
+          const now = snapshot.lock;
+          if (!lock.paused && now === lock && owns(now) && !now.paused && !mic) void listen(now);
+        }
+      }
       async function listen(lock) {
         let m;
         const fail = e => {
           if (mic !== m) return;
           closeMic();
           update({ error: reason(e, '麦克风或实时连接失败，请检查权限与凭据后重试。') });
-          void api('voice/stop' + lease(lock), {}).catch(failed);
+          // Best-effort teardown: a 409 here must never replace the real failure shown above.
+          void api('voice/stop' + lease(lock), {}).catch(() => {});
         };
         try {
-          m = mic = media(lease(lock), fail, playing => update({ playing }), sound());
+          m = mic = media(lease(lock), fail, playing => update({ playing }), sound(), canRecord);
           if (lock.routeMode === 'escort_only') return;
           await m.acquire();
           if (m !== mic) return;
@@ -221,18 +295,19 @@ window.__ModuleLoader__.load({
       function bind(lock) {
         const prev = snapshot.lock;
         const mouth = prev.speechOutputMode !== lock.speechOutputMode;
-        const changed = prev.lockedAt !== lock.lockedAt || prev.routeMode !== lock.routeMode || mouth;
+        const changed = ['inputMode', 'bargeInMode', 'silenceMs'].some(k => prev[k] !== lock[k]) ||
+          prev.paused !== lock.paused || prev.ownerTabId !== lock.ownerTabId || prev.lockedAt !== lock.lockedAt || prev.routeMode !== lock.routeMode || mouth;
         // Escort mode has no microphone or Realtime session: switching MiMo and mute only drops queued audio.
-        const keep = mic && owns(lock) && lock.routeMode === 'escort_only' && prev.lockedAt === lock.lockedAt && prev.routeMode === lock.routeMode;
+        const keep = mic && !lock.paused && owns(lock) && lock.routeMode === 'escort_only' && prev.lockedAt === lock.lockedAt && prev.routeMode === lock.routeMode;
         if (changed && !keep) closeMic();
         else if (mouth) mic?.flush();
-        if (prev.lockedAt !== lock.lockedAt) pending = '';
+        if (lock.paused || prev.lockedAt !== lock.lockedAt) pending = '';
         update({ lock, ...(changed && { main: 'idle', playing: false, error: '', entries: [], subtitle: '' }) });
-        if (owns(lock) && ((changed && !keep) || !mic)) void listen(lock);
+        if (!lock.paused && owns(lock) && ((changed && !keep) || !mic)) void listen(lock);
       }
       async function deliver({ text, sessionId, final }) {
         const { lock } = snapshot;
-        if (!owns(lock) || sessionId !== lock.sessionId || !final || lock.routeMode !== 'conversation') return;
+        if (lock.paused || !owns(lock) || sessionId !== lock.sessionId || !final || lock.routeMode !== 'conversation') return;
         const view = composer?.sessionId === sessionId ? composer : null;
         const actions = view?.inputActions;
         if (!lock.autoSend) {
@@ -257,14 +332,25 @@ window.__ModuleLoader__.load({
           actions.setDraft(text);
           view.draft = text;
           await new Promise(done => setTimeout(done, 0));
-          if (snapshot.lock.lockedAt !== lock.lockedAt) return;
+          if (snapshot.lock !== lock) return;
           if (await actions.submit() !== false) { if (composer === view) view.draft = ''; return; }
         }
         // 3. The host route.
-        if (lock.lockedAt === snapshot.lock.lockedAt) await api('session/dispatch' + lease(lock), { sessionId, tabId: TAB_ID, text });
+        if (lock === snapshot.lock) await api('session/dispatch' + lease(lock), { sessionId, tabId: TAB_ID, text });
       }
       function receive(type, e) {
         if (type === 'lock') return bind(e);
+        if (type === 'main_brain_dispatch') {
+          const { lock } = snapshot;
+          if (!owns(lock) || lock.paused || lock.routeMode !== 'realtime_butler' || lock.lockedAt !== e.lockedAt || lock.sessionId !== e.sessionId) return;
+          void (async () => {
+            const session = service('sessions')?.binding?.(lock.sessionId)?.session;
+            if (typeof session?.prompt !== 'function') throw new Error('未能发送到控屏对话');
+            const result = await session.prompt([{ type: 'text', text: e.request }], 'queue');
+            if (result?.ok === false) throw new Error('未能发送到控屏对话');
+          })().catch(failed);
+          return;
+        }
         if (type === 'desktop') update({ running: e.running });
         if (type === 'state') {
           update({ state: e.state });
@@ -298,15 +384,22 @@ window.__ModuleLoader__.load({
         stream = new EventSource(originBase() + API + 'events' + query, { withCredentials: true });
         stream.onopen = () => { connected = true; update({ error: '' }); for (const finish of [...opened]) finish(true); };
         stream.onerror = () => { connected = false; if (snapshot.lock.locked) update({ error: '正在重连 Skywing…' }); };
-        for (const type of ['lock', 'state', 'desktop', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'tts_audio']) {
+        for (const type of ['lock', 'state', 'desktop', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'main_brain_dispatch', 'tts_audio']) {
           stream.addEventListener(type, event => receive(type, JSON.parse(event.data)));
         }
       }
       return {
         init(context) {
           ctx = context;
+          // Captured element blur (e.g. focusing the hold button) is not a lost window.
+          // Ctrl+wheel (zoom) and Ctrl+click are shortcuts, never a hold-to-talk turn.
+          const shortcut = e => { if (e?.ctrlKey && (ctrlTimer || holding === 'ctrl')) cancelKey(); };
+          const keys = { keydown: keyDown, keyup: keyUp, wheel: shortcut, pointerdown: shortcut,
+            blur: e => { if (e.target === window) cancelHold(); } };
+          for (const [name, handler] of Object.entries(keys)) window.addEventListener?.(name, handler, true);
           ensureStream();
           return () => {
+            for (const [name, handler] of Object.entries(keys)) window.removeEventListener?.(name, handler, true);
             connected = false; stream?.close(); stream = undefined; closeMic();
             for (const finish of [...opened]) finish(false);
             const old = audio; audio = undefined; void Promise.resolve(old?.close?.()).catch(() => {});
@@ -334,7 +427,7 @@ window.__ModuleLoader__.load({
             if (!sessionId && result?.sessionId) await open(result.sessionId);
           } catch (e) { failed(e); }
         },
-        open, release: () => stop(), emergency: () => stop(true),
+        open, togglePause, beginHold, endHold, release: () => stop(), emergency: () => stop(true),
         options: patch => { unlockAudio(); return api('lock/options' + lease(snapshot.lock), patch).catch(failed); },
       };
     })();
@@ -371,6 +464,7 @@ window.__ModuleLoader__.load({
       function change(group, key, val) {
         notify('');
         setPatch(prev => ({ ...prev, [group]: { ...prev[group], [key]: val,
+          ...(key === 'routeMode' && { speechOutputMode: val === 'conversation' ? 'mimo' : val === 'escort_only' ? 'mute' : 'realtime' }),
           ...(key === 'kind' && { model: presets[kinds.indexOf(val)][0] }), ...(key === 'provider' && { model: data.models[val]?.[0]?.id ?? '' }) } }));
       }
       function field(label, group, key, choices, custom = false, attrs = {}) {
@@ -418,6 +512,9 @@ window.__ModuleLoader__.load({
           field('model', 'voice', 'model', presets[Number(gemini)], true),
           gemini ? field('proxy', 'voice', 'proxyUrl', null, false, { placeholder: 'http://127.0.0.1:18002' }) : field('region', 'voice', 'region', ['beijing', 'singapore']),
           !gemini && field('workspace', 'voice', 'workspaceId', null, false, { type: 'password', autoComplete: 'new-password', placeholder: t(dsCred?.workspaceIdConfigured ? 'detected' : 'empty') }),
+          field('inputMode', 'voice', 'inputMode', inputs), field('bargeInMode', 'voice', 'bargeInMode', interruptions),
+          h('div', null, field('silenceMs', 'voice', 'silenceMs', null, false, { type: 'number', min: 500, max: 5000, step: 1,
+            onChange: e => change('voice', 'silenceMs', Number(e.target.value)) }), h('small', null, t('silenceHint'))),
           !gemini && field('speaker', 'voice', 'voice', ['Tina', 'Cherry', 'Ethan']), toggle('audioOnly', 'voice', 'audioOnly'),
           h('label', null, t(gemini ? 'keyGemini' : 'keyDashscope'),
             h('input', {
@@ -443,7 +540,7 @@ window.__ModuleLoader__.load({
         tab === 'voice' && lock.locked && h(Dock, {}),
         tab === 'voice' && h('article', { className: 'feed', ref: feed, role: 'log' }, ...entries.map((e, i) => h('p', { key: i }, t(e.role || 'action'), ': ', e.text))),
         tab === 'voice' && h('div', { className: 'row' }, h('input', { value: utterance, onChange: e => setUtterance(e.target.value), placeholder: t('send') }),
-          button(t('send'), () => api('voice/text' + lease(lock), { text: utterance }).then(() => setUtterance('')).catch(failed), '', !utterance || !owns(lock) || lock.routeMode !== 'direct_subbrain' || state === 'idle')),
+          button(t('send'), () => api('voice/text' + lease(lock), { text: utterance }).then(() => setUtterance('')).catch(failed), '', !utterance || !owns(lock) || lock.paused || !['direct_subbrain', 'realtime_butler'].includes(lock.routeMode) || state === 'idle')),
         tab === 'status' && h('article', null, h('p', null, t('mutex'), ': ', t(status.mutex?.locked ? 'busy' : 'idle')),
           h('p', null, 'DeskDive: ', t(status.actuator?.running ? 'running' : 'off')),
           h('p', null, 'UIA: ', t(!status.uia?.supported ? 'unsupported' : status.uia.enabled ? 'on' : 'off')),
@@ -458,20 +555,20 @@ window.__ModuleLoader__.load({
       const draft = typeof useInput === 'function' ? useInput(s => s?.draft ?? '') : '';
       useEffect(() => active ? skywingTabRuntime.view({ sessionId, inputActions, running, draft }) : undefined,
         [active, sessionId, inputActions, running, draft]);
-      const label = disabled ? 'Skywing 正在另一对话运行中，请先停止后再切换' : active ? '控屏中 · 点击停止' : '开启 Skywing 控屏';
+      const label = disabled ? 'Skywing 正在另一对话运行中，请先停止后再切换' : active ? (lock.paused ? '已暂停 · 点恢复' : '控屏中 · 点暂停') : '开启 Skywing 控屏';
       const style = { border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 14, padding: '4px 8px',
         background: active ? '#087969' : 'transparent', color: active ? 'white' : 'inherit', fontSize: 12,
         boxShadow: active ? '0 0 9px #16be9e66' : undefined, opacity: disabled ? .45 : 1, cursor: disabled ? 'default' : 'pointer' };
       return h('span', { style: { display: 'inline-flex', gap: 3, alignItems: 'center' } },
         h('button', { type: 'button', style, disabled: !!disabled, title: label, 'aria-label': label,
-          onClick: disabled ? undefined : active ? skywingTabRuntime.release : () => skywingTabRuntime.start(sessionId, title) }, active ? label : 'Skywing'),
+          onClick: disabled ? undefined : active ? skywingTabRuntime.togglePause : () => skywingTabRuntime.start(sessionId, title) }, active ? label : 'Skywing'),
         !lock.locked && error && h('small', { role: 'alert' }, error));
     }
     function Dock({ sessionId }) {
-      const { lock, state, main, playing, running, subtitle, error } = useRuntime();
+      const { lock, state, main, playing, running, holding, subtitle, error } = useRuntime();
       if (!lock.locked) return null;
       const disabled = !owns(lock);
-      const label = running || state === 'executing' ? '控屏执行中' : playing && lock.speechOutputMode === 'mimo' ? 'MiMo 播报中'
+      const label = lock.paused ? '已暂停（点恢复继续）' : running || state === 'executing' ? '控屏执行中' : playing && lock.speechOutputMode === 'mimo' ? 'MiMo 播报中'
         : main === 'thinking' ? '主脑处理中' : lock.routeMode === 'escort_only' ? '0费护航中' : state === 'speaking' ? '实时播报中'
         : state === 'listening' ? '聆听中' : state === 'connecting' ? '连接中' : '语音未连接';
       const select = (key, name, options) => h('select', { value: lock[key], disabled, title: name, 'aria-label': name,
@@ -480,8 +577,31 @@ window.__ModuleLoader__.load({
         h('div', { className: 'row' }, h('span', { className: 'badge' }, label),
           h('strong', { title: lock.sessionId, style: { maxWidth: 155, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, lock.sessionTitle || lock.sessionId),
           sessionId !== lock.sessionId && h('button', { type: 'button', onClick: () => skywingTabRuntime.open(lock.sessionId) }, '回到控屏对话'),
-          h('button', { type: 'button', className: 'danger', style: { marginLeft: 'auto' }, onClick: skywingTabRuntime.emergency }, '停止并释放')),
+          h('button', { type: 'button', disabled, style: { marginLeft: 'auto', fontWeight: 700, color: '#102219',
+            background: lock.paused ? '#4ade80' : '#fbbf24' }, onClick: skywingTabRuntime.togglePause }, lock.paused ? '恢复' : '暂停'),
+          h('button', { type: 'button', className: 'danger', onClick: skywingTabRuntime.emergency }, '退出控屏')),
         h('div', { className: 'row' }, select('routeMode', '路由模式', routes), select('speechOutputMode', '播报嘴', mouths),
+          lock.routeMode !== 'escort_only' && select('inputMode', '说话方式', inputs),
+          lock.routeMode !== 'escort_only' && select('bargeInMode', '打断方式', interruptions),
+          lock.routeMode !== 'escort_only' && (lock.inputMode === 'hold'
+            ? h('button', { type: 'button', disabled: disabled || lock.paused, className: holding ? 'danger' : 'primary',
+              style: { touchAction: 'none', userSelect: 'none' }, title: '松手发送，Esc 取消',
+              onPointerDown: e => {
+                if (e.button !== 0 || e.isPrimary === false) return;
+                e.currentTarget.setPointerCapture?.(e.pointerId); skywingTabRuntime.beginHold('pointer');
+              },
+              onPointerUp: () => skywingTabRuntime.endHold('pointer'),
+              onPointerCancel: () => skywingTabRuntime.endHold('pointer', true),
+              onLostPointerCapture: () => skywingTabRuntime.endHold('pointer', true),
+            }, holding ? '松手发送 · Esc 取消' : '按住说话 (或长按 Ctrl)')
+            : h('label', { className: 'row', title: zh.silenceHint }, '停顿', h('input', { key: lock.silenceMs, type: 'number',
+              disabled, min: 500, max: 5000, step: 1, defaultValue: lock.silenceMs, style: { width: 78 },
+              onBlur: e => {
+                const silenceMs = Number(e.target.value);
+                if (!Number.isInteger(silenceMs) || silenceMs < 500 || silenceMs > 5000) e.target.value = lock.silenceMs;
+                else if (silenceMs !== lock.silenceMs) void skywingTabRuntime.options({ silenceMs });
+              }, onKeyDown: e => { if (e.key === 'Enter') e.currentTarget.blur(); },
+            }), 'ms')),
           h('label', { className: 'row' }, h('input', { type: 'checkbox', disabled, checked: lock.autoSend,
             onChange: e => skywingTabRuntime.options({ autoSend: e.target.checked }) }), '自动发送'),
           (error || subtitle) && h('small', { role: 'status', style: { overflowWrap: 'anywhere' } }, error || subtitle.slice(-140))));
