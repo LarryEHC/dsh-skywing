@@ -150,6 +150,63 @@ cancel. The host never kills the worker during a hold, because a killed process 
 its `finally` block: its timeout is extended by the hold, and shutdown closes the pipe
 instead.
 
+## Background main brain
+
+On `realtime_butler` and `vision_stream` the realtime model delegates research, web search,
+workspace files, code, DSH plugins / MCP / skills and multi-agent planning to the planner
+through `ask_main_brain`. The planner runs in the bound DSH session, so everything the
+session can do (tools, plugins, sub-agents) is available to it.
+
+```
+ realtime model ──ask_main_brain──▶ voice adapter ──bridge.ask──▶ mainBrain (web-api.js)
+        ▲  dispatched (at once)          │                              │ sessionController.prompt
+        │                                │                              ▼   (mode: queue)
+        │                                │                        DSH session (planner)
+        │                                │                              │ session/event · llm/stream
+        └── [后台主脑结果] at a quiet ◀───┴──── done / timeout / … ◀──────┘
+            boundary
+```
+
+**Async dispatch.** With `mainBrain.asyncDispatch` (default on) the adapter answers the tool
+call with `status: "dispatched"` immediately and keeps one background `AbortController`. A
+second request while it runs gets `busy`. The result is queued (five newest kept) and spoken
+into the realtime session as one bounded, untrusted-data update. `#flushBackground` sends it
+only when the user is not speaking, no response is open, no update is already in flight, and
+no foreground tool or batch is running. `response.created` hands gating to the open response
+and clears `userSpeaking` and `updateSent`, so a missed `speech_stopped` cannot wedge the
+queue; if sending fails the update goes back to the head of the queue. Gemini Live ends an
+interrupted turn without `turnComplete`, so its adapter closes the open response with a
+`cancelled` `response.done` on `serverContent.interrupted`. Stop commands, `cancel_tool`,
+pause, exit, route changes and voice errors abort the task, and a late answer is dropped.
+With async dispatch off the call waits, as before, inside the tool.
+
+**Receipt.** `mainBrain` owns at most one waiter. Two inputs can answer it:
+
+1. The `llm/stream` tap in `lib/index.js`, which claims the waiter when a stream for the
+   bound session opens. A stream that ends in a tool step only drops its preamble and waits
+   for the next one. A claimed stream is never narrated by MiMo: the realtime model will
+   summarize the answer and that summary is what gets spoken.
+2. The global `session/event` subscription. DSH 0.3 publishes `{ type, seq, time, data }`
+   with `data.message.content` blocks (`text`, `reasoning`, `tool-call`) and `turn/end`
+   carrying `data.reason.kind`. Once the session reports native events, the waiter accepts
+   output only after the `user/message` that carries its own request, so a turn already in
+   flight when the prompt was queued is never taken for the answer. An assistant step with a
+   `tool-call` resets the text, so only the final answer is reported. `aborted`,
+   `interrupted` and `forked` end the request as interrupted; `error` and `blocked` as
+   unavailable. Legacy bridges that put the payload on the event itself, or send
+   `turn/abort` and `turn/error`, still work.
+
+The web API mirrors the adapter's `main_brain_bg` state for the owning tab and replays it to a
+reconnecting tab. Pause, release, a route change and a voice stop or error reset it to idle,
+so a stale "running" badge never survives the task.
+
+**Session defaults.** **New control session** creates the DSH session in
+`mainBrain.cwd` (an absolute path, preferred) or `mainBrain.workspaceId`, falling back to the
+first registered workspace. It then applies `provider` / `model` / `reasoningEffort` through
+`sessionController.selectModel` and the title through `rename`; either failing keeps the DSH
+default and posts a notice. Existing sessions are never changed. The timeout is
+`mainBrain.timeoutSec` (10–1800 s, default 300).
+
 ## Host and browser
 
 `lib/web-api.js` serves `/skywing/api/*` from the DSH web server: settings, status, the

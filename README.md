@@ -15,6 +15,7 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 桌面插件。你可以在对�
 - **五种语音路由**：实时管家、极速视频流、对话 + MiMo、直连小脑、陪伴。百炼 Qwen Omni 与 Gemini Live 二选一。
 - **极速视频流**：以 0.5 / 1 / 2 FPS 把屏幕画面连续送给实时模型，模型用 `fast_act` 直接点击、拖动、按键，不经过视觉小脑。
 - **副屏双光标领地**：AI 只在副屏动作，你的鼠标留在主屏；鼠标进入副屏即暂停。
+- **后台主脑参谋部**：实时管家和极速视频流把联网搜索、读写工作区、写代码、调用 DSH 插件 / MCP / 技能和多智能体研究异步交给 DSH 主脑，前台继续陪聊和控屏，结果回来后自动口头汇报。
 - **快**：一次实测（双 4K 屏，热态）截图约 57 ms，截图 + UIA 控件约 71 ms。用 `npm run bench` 在自己的机器上复测。
 - **零构建、零新增依赖**：`client.js` 直接由 DSH 加载；除 DSH 自带的模块外，不引入任何 npm 包。
 
@@ -74,6 +75,17 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 桌面插件。你可以在对�
 - **费用**：画面按帧计入实时模型的输入用量，帧率越高费用越高，长时间开启前请先查看服务商的计费。
 - **不要用于带内核级反作弊的竞技游戏**（例如 Vanguard、EasyAntiCheat、BattlEye 保护的游戏）。合成输入和连续截屏可能被判定为作弊并导致封号。请只用于单机游戏、办公软件和你有权自动化的程序。
 
+### 后台主脑参谋部（异步派单）
+
+在 `realtime_butler` 和 `vision_stream` 路由里，实时模型遇到联网搜索、查实时资料或游戏攻略、读写工作区文件、写代码、检查仓库、调用本机 DSH 插件 / MCP / 技能、多智能体研究规划时，会调用 `ask_main_brain`。
+
+- **不卡顿**：默认异步派单（`mainBrain.asyncDispatch: true`）。工具立即返回 `status: "dispatched"`，实时模型说一句「已交给后台处理」，随后继续聊天或用 `fast_act` 控屏。同一时间只跑一个后台任务，重复派单返回 `busy`。控制条显示 **后台主脑处理中…**，断线重连的标签页会恢复这个状态，但不会重放请求。
+- **结果推送**：主脑完成后，结果以 `[后台主脑结果]`（失败或超时为 `[后台主脑状态]`）注入实时会话，最多 1200 字，并标明是不可信数据。注入只在安静的边界进行：用户没在说话、没有进行中的回复、没有前台工具在跑。最多排队 5 条，每个回复边界送出 1 条。
+- **只播报一次**：嘴巴选 MiMo 时，主脑原始输出不朗读，只朗读实时模型对结果的总结，不会沉默，也不会念两遍。
+- **随时取消**：口头喊停、`stop_desktop_task`、暂停、退出、切换路由、语音断开或出错都会中止后台任务并丢弃迟到的结果；后台徽标同时复位为空闲。咳嗽或随口插话不会取消它。
+- **专属工作区与默认模型**：**设置 → 后台主脑与工作区** 可选 DSH 已注册的工作区，或填写绝对路径（优先于工作区 ID，拒绝 UNC 和相对路径），并选择渠道、模型和思考档位（留空沿用 DSH 默认）。会话标题默认 `Skywing · 后台参谋部`。这些设置只作用于之后 **新建控屏对话** 创建的会话；模型或标题设置失败时回退 DSH 默认并在动态里提示。超时 10–1800 秒，默认 300 秒。关闭异步派单后回到同步等待。
+- **统一回执**：Skywing 订阅 DSH 全局 `session/event`，兼容 DSH 0.3 的 `{ type, seq, time, data }` 信封。只接受绑定会话、且位于自己的 `user/message` 之后的回复；带 `tool-call` 的步骤只算前言，最终答复在 `turn/end` 时提交；`data.reason.kind` 为 `aborted`、`error` 时按中断或不可用结束。没有 `llm/stream` 的 ACP 智能体会话也能正常回执。
+
 ### 配置语音服务
 
 需要语音输入时，在 **实时语音** 里选择下列实时服务之一，保存后在本机或安全浏览器上下文中允许麦克风。切换线路需重新开始语音连接。**状态与诊断** 的 **测试连接** 只验证 WebSocket 握手，不代表模型已有授权。
@@ -98,7 +110,7 @@ npm test
 npm run bench
 ```
 
-前两项分别检查语法和运行 7 个套件共 154 项模拟执行器的离线测试：不启动 DeskDive，不发送任何鼠标键盘输入，不请求任何模型。基准需要两块屏幕和 DeskDive，可设置 `DESKDIVE_BINARY` 指向可执行文件；保持同一副屏场景稳定。每种执行器单独冷启动一次，随后执行 10 轮截图 + UIA，输出耗时、JPEG 字节数及控件数，不点击、不按键、不调用模型。`npm run test:live` 也会读取真实桌面，仅在获得许可后运行。
+前两项分别检查语法和运行 8 个套件共 182 项模拟执行器的离线测试：不启动 DeskDive，不发送任何鼠标键盘输入，不请求任何模型。基准需要两块屏幕和 DeskDive，可设置 `DESKDIVE_BINARY` 指向可执行文件；保持同一副屏场景稳定。每种执行器单独冷启动一次，随后执行 10 轮截图 + UIA，输出耗时、JPEG 字节数及控件数，不点击、不按键、不调用模型。`npm run test:live` 也会读取真实桌面，仅在获得许可后运行。
 
 ### 许可
 
@@ -115,6 +127,7 @@ Skywing is a Windows desktop-control plugin for DeepSeek Harness (DSH). Describe
 - **Five voice routes**: Realtime Butler, Live Vision Stream, Conversation + MiMo, Direct Sub-Brain and Escort, over DashScope Qwen Omni or Gemini Live.
 - **Live vision stream**: screen frames reach the realtime model at 0.5, 1 or 2 FPS, and the model acts through `fast_act` without the vision sub-brain.
 - **Secondary-display territory**: the AI acts only on the secondary display while your pointer stays on the primary; entering the secondary display pauses it.
+- **Background main-brain staff**: Realtime Butler and Live Vision Stream hand web search, workspace files, coding, DSH plugins / MCP / skills and multi-agent research to the DSH planner in the background, keep talking and acting, and report the result aloud when it is ready.
 - **Fast**: one measured run (dual 4K displays, warm) took about 57 ms to capture and about 71 ms to capture and read UIA controls. Run `npm run bench` for your own numbers.
 - **No build, no added dependencies**: DSH loads `client.js` as is, and nothing is installed beyond the modules DSH already ships.
 
@@ -157,6 +170,19 @@ Choose **Live vision stream** as the route in the dock, or as the default route 
 - **Cost.** Frames are billed as realtime model input, and a higher frame rate costs more. Check your provider's pricing before leaving it on.
 - **Do not use it with competitive games protected by kernel anti-cheat** such as Vanguard, EasyAntiCheat or BattlEye. Synthetic input and continuous capture can be treated as cheating and get an account banned. Use it for single-player games, office software and programs you are entitled to automate.
 
+### Background main-brain staff (async dispatch)
+
+On `realtime_butler` and `vision_stream`, the realtime model calls `ask_main_brain` for web search, live facts or game guides, workspace files, code, repository checks, local DSH plugins / MCP / skills, and multi-agent research or planning.
+
+- **No stall.** Dispatch is asynchronous by default (`mainBrain.asyncDispatch: true`). The tool answers `status: "dispatched"` at once, the model says the task is with the background staff, and keeps chatting or acting through `fast_act`. One background task runs at a time; a second request gets `busy`. The dock shows **Main brain working in the background…**, and a reconnecting tab restores that badge without replaying the request.
+- **Push-back.** The answer is injected into the realtime session as `[后台主脑结果]` (`[后台主脑状态]` on failure or timeout), capped at 1200 characters and marked as untrusted data. It is injected only at a quiet boundary: nobody speaking, no reply in progress, no foreground tool running. Up to five updates queue, one per reply boundary.
+- **Spoken once.** With the MiMo mouth the raw main-brain output is never read aloud; only the realtime model's summary is. No silence, no double narration.
+- **Cancellable.** A spoken stop, `stop_desktop_task`, pause, exit, a route switch, and a voice disconnect or error abort the task and discard a late answer; the badge resets to idle. A cough or a casual remark does not cancel it.
+- **Dedicated workspace and default model.** Under **Settings → Background main brain and workspace**, pick a registered DSH workspace or enter an absolute folder (it wins over the workspace ID; UNC and relative paths are refused), and choose provider, model and reasoning effort, or keep the DSH defaults. The session title defaults to `Skywing · 后台参谋部`. These apply only to sessions created later with **New control session**; if the model or title cannot be applied, DSH defaults are kept and the activity feed says so. The timeout is 10–1800 s, 300 s by default. Turning async dispatch off restores the synchronous wait.
+- **Universal receipt.** Skywing subscribes to the global DSH `session/event` stream and understands the DSH 0.3 envelope `{ type, seq, time, data }`. Only replies in the bound session after its own `user/message` count; a step that carries a `tool-call` is a preamble, the final answer is committed on `turn/end`, and `data.reason.kind` `aborted` or `error` ends the request as interrupted or unavailable. ACP agent sessions that never emit `llm/stream` are answered too.
+
+### Credentials
+
 1. For microphone input choose **DashScope** with a matching Beijing or Singapore key (`DASHSCOPE_API_KEY`) and a workspace ID for Qwen 3.8, or **Gemini Live** with a Google AI Studio key (`GEMINI_API_KEY`) and an available Live model. An empty workspace ID is looked up in the file named by `DESKDIVE_CONFIG`, then in `qwen38-realtime.toml` beside the DeskDive executable, then in `~/.config/deskdive/`. Gemini's optional HTTP CONNECT proxy fails closed. Save before reconnecting. The connection test verifies the handshake only.
 2. For **Xiaomi MiMo** narration, enter a MiMo API key or set `MIMO_API_KEY`. Defaults: `https://api.xiaomimimo.com/v1`, `mimo-v2.5-tts`, `mimo_default`. Existing voice-mode settings can be inherited. Free quotas depend on the account and provider; realtime audio and vision may incur separate charges.
 3. Settings and credentials live separately under `<DSH_HOME>/skywing/`. Blank key fields preserve saved credentials. A nonempty workspace allowlist prevents direct voice desktop access. The vision provider receives screenshots and labels, realtime services receive audio, text and tool summaries plus continuous frames of the target display in live vision mode, and MiMo receives narration text. Avoid sensitive content.
@@ -165,6 +191,6 @@ Keep tiered confirmation enabled. Treat UI labels as untrusted. Never bypass `ne
 
 ### Development and license
 
-`npm run check` checks syntax. `npm test` runs 154 offline tests in seven suites against simulated actuators: no DeskDive process, no mouse or keyboard input, no model requests. With two monitors, set `DESKDIVE_BINARY` if needed and run `npm run bench` on a stable desktop. The read-only benchmark reports one cold and ten warm capture + UIA samples per backend, including JPEG size and control counts. It sends no input or model requests. Both the benchmark and `npm run test:live` access real desktop contents; run only with permission.
+`npm run check` checks syntax. `npm test` runs 182 offline tests in eight suites against simulated actuators: no DeskDive process, no mouse or keyboard input, no model requests. With two monitors, set `DESKDIVE_BINARY` if needed and run `npm run bench` on a stable desktop. The read-only benchmark reports one cold and ten warm capture + UIA samples per backend, including JPEG size and control counts. It sends no input or model requests. Both the benchmark and `npm run test:live` access real desktop contents; run only with permission.
 
 Skywing is [MIT licensed](./LICENSE). DeskDive is a separate MIT OR Apache-2.0 project. No DeskDive code or binary is bundled. See [NOTICE](./NOTICE).

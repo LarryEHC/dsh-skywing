@@ -26,6 +26,16 @@
     "defaultTimeoutSec": 120,
     "maxTokens": 1024
   },
+  "mainBrain": {
+    "workspaceId": "",
+    "cwd": "",
+    "provider": "",
+    "model": "",
+    "reasoningEffort": "",
+    "sessionTitle": "Skywing · 后台参谋部",
+    "asyncDispatch": true,
+    "timeoutSec": 300
+  },
   "safety": {
     "mode": "tiered",
     "confirmHighRisk": true
@@ -46,7 +56,6 @@
     "inputMode": "toggle",
     "bargeInMode": "auto",
     "silenceMs": 1500,
-    "mainBrainTimeoutMs": 120000,
     "autoSend": true
   }
 }

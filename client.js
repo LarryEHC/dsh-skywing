@@ -7,6 +7,10 @@ window.__ModuleLoader__.load({
       nav: 'Skywing 控屏与语音', tagline: 'DSH 主脑规划 · 视觉小脑定位 · 原生执行器落地，可用实时语音指挥，也可只占用副屏。',
       desktop: '桌面与双屏', voice: '实时语音', status: '状态与诊断',
       locked: '已锁定', unlocked: '未锁定', newSession: '新建控屏对话', stopRelease: '停止并释放', backToSession: '回到控屏对话',
+      mainBrainCard: '后台主脑与工作区', mainBrainDesc: '新建绑定会话时使用以下工作区和模型。已绑定的会话不受影响。',
+      mainWorkspace: '默认工作区', firstWorkspace: '自动（首个工作区）', mainFolder: '指定工作区文件夹（可选，优先于上方工作区）', folderHint: '留空则使用上方工作区',
+      mainProvider: '后台主脑渠道', keepModel: '沿用 DSH 当前模型', mainModel: '后台主脑模型', mainEffort: '后台思考档位', keepEffort: '沿用默认',
+      mainTimeout: '后台任务超时 (秒)', mainAsync: '异步后台派单（不卡顿，跑完自动语音汇报）', dockBackground: '后台主脑处理中…',
       brainTitle: '视觉小脑', brainDesc: '看屏幕并决定下一步动作的模型。选一个支持图像输入的渠道与模型。',
       actuatorTitle: '执行器与屏幕', actuatorDesc: '动作如何落到桌面，以及操作哪一块屏幕。',
       actuatorMode: '执行器模式', singleMode: 'DeskDive（单光标默认）', dualMode: '副屏双光标领地（原生无焦点 + 瞬借瞬还）',
@@ -56,6 +60,10 @@ window.__ModuleLoader__.load({
       nav: 'Skywing Control', tagline: 'DSH plans, a vision sub-brain grounds, a native actuator acts. Drive it by voice, or confine it to a secondary display.',
       desktop: 'Desktop & displays', voice: 'Realtime voice', status: 'Status & diagnostics',
       locked: 'Locked', unlocked: 'Not locked', newSession: 'New control session', stopRelease: 'Stop and release', backToSession: 'Back to control session',
+      mainBrainCard: 'Background main brain and workspace', mainBrainDesc: 'These workspace and model defaults apply to newly created sessions only.',
+      mainWorkspace: 'Default workspace', firstWorkspace: 'Automatic (first workspace)', mainFolder: 'Workspace folder (optional, overrides workspace)', folderHint: 'Leave blank to use the selected workspace',
+      mainProvider: 'Background provider', keepModel: 'Keep current DSH model', mainModel: 'Background model', mainEffort: 'Background reasoning effort', keepEffort: 'Use default',
+      mainTimeout: 'Background timeout (seconds)', mainAsync: 'Run in the background and announce results when ready', dockBackground: 'Main brain working in the background…',
       brainTitle: 'Vision sub-brain', brainDesc: 'The model that reads the screen and decides the next action. Pick a provider and model with image input.',
       actuatorTitle: 'Actuator & displays', actuatorDesc: 'How actions reach the desktop, and which display they target.',
       actuatorMode: 'Actuator mode', singleMode: 'DeskDive (single cursor, default)', dualMode: 'Secondary display (native background + flash borrow)',
@@ -462,7 +470,7 @@ window.__ModuleLoader__.load({
         if (changed && !keep) closeMic();
         else if (mouth) mic?.flush();
         if (lock.paused || prev.lockedAt !== lock.lockedAt) pending = '';
-        update({ lock, ...(changed && { main: 'idle', playing: false, error: '', entries: [], subtitle: '' }) });
+        update({ lock, ...(changed && { background: false, main: 'idle', playing: false, error: '', entries: [], subtitle: '' }) });
         if (!lock.paused && owns(lock) && ((changed && !keep) || !mic)) void listen(lock);
       }
       async function deliver({ text, sessionId, final }) {
@@ -523,6 +531,7 @@ window.__ModuleLoader__.load({
             update({ error: detail || t('errVoice') });
           }
         }
+        if (type === 'main_brain_bg') update({ background: e.state === 'running' });
         if (type === 'main_turn') update({ main: e.state });
         if (type === 'barge_in') { mic?.flush(); update({ main: 'idle' }); }
         if (type === 'utterance') { void deliver(e).catch(() => update({ error: t('errDispatchSession') })); return; }
@@ -546,7 +555,7 @@ window.__ModuleLoader__.load({
         stream = new EventSource(originBase() + API + 'events' + query, { withCredentials: true });
         stream.onopen = () => { connected = true; update({ error: '' }); for (const finish of [...opened]) finish(true); };
         stream.onerror = () => { connected = false; if (snapshot.lock.locked) update({ error: t('reconnecting') }); };
-        for (const type of ['lock', 'state', 'desktop', 'vision', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'main_brain_dispatch', 'tts_audio']) {
+        for (const type of ['lock', 'state', 'desktop', 'vision', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'main_brain_bg', 'main_brain_dispatch', 'tts_audio']) {
           stream.addEventListener(type, event => receive(type, JSON.parse(event.data)));
         }
       }
@@ -626,7 +635,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'hero-text' }, h('h2', null, t('nav')), h('p', null, t('tagline'))), actions);
       if (!data) return h('section', { className: root }, h('style', null, css), hero(),
         h('p', { className: 'notice', role: 'status' }, notice || t('loading'), ' ', notice && button(t('retry'), load)));
-      const value = (group, key) => patch[group]?.[key] ?? data.config[group][key] ?? '';
+      const value = (group, key) => patch[group]?.[key] ?? data.config[group]?.[key] ?? '';
       const dual = value('actuator', 'kind') === 'dual-monitor';
       const screens = (data.monitors ?? []).map(({ id, primary, bounds }) => ({
         id, name: id + ' · ' + t(primary ? 'primaryMonitor' : 'secondaryMonitor') + ' · ' + bounds.width + '×' + bounds.height,
@@ -688,6 +697,15 @@ window.__ModuleLoader__.load({
           field('provider', 'subBrain', 'provider', data.providers, true), field('model', 'subBrain', 'model', data.models[value('subBrain', 'provider')] ?? [], true),
           field('effort', 'subBrain', 'reasoningEffort', ['none', 'low', 'medium', 'high']), field('safety', 'safety', 'mode', ['tiered', 'step-confirm', 'unrestricted']),
           number('batch', 'maxBatchActions', 10), number('steps', 'defaultMaxSteps', 50)),
+        tab === 'desktop' && data.config.mainBrain && h('article', { className: 'fields mainBrainCard' }, head('mainBrainCard', 'mainBrainDesc'),
+          field('mainWorkspace', 'mainBrain', 'workspaceId', [{ id: '', name: t('firstWorkspace') }, ...(data.workspaces ?? [])]),
+          field('mainFolder', 'mainBrain', 'cwd', null, false, { placeholder: t('folderHint') }),
+          field('mainProvider', 'mainBrain', 'provider', [{ id: '', name: t('keepModel') }, ...(data.providers ?? [])]),
+          field('mainModel', 'mainBrain', 'model', data.models[value('mainBrain', 'provider')] ?? [], true),
+          field('mainEffort', 'mainBrain', 'reasoningEffort', [{ id: '', name: t('keepEffort') }, 'none', 'low', 'medium', 'high', 'xhigh']),
+          field('mainTimeout', 'mainBrain', 'timeoutSec', null, false, { type: 'number', min: 10, max: 1800,
+            onChange: e => change('mainBrain', 'timeoutSec', Number(e.target.value)) }),
+          h('div', { className: 'checks' }, toggle('mainAsync', 'mainBrain', 'asyncDispatch'))),
         tab === 'desktop' && h('article', { className: 'fields' }, head('actuatorTitle', 'actuatorDesc'),
           field('actuatorMode', 'actuator', 'kind', modes),
           field('monitor', 'actuator', 'defaultMonitorId', [{ id: '', name: t('autoMonitor') },
@@ -769,7 +787,7 @@ window.__ModuleLoader__.load({
     }
     // Composer dock. Row 1: status, bound session, pause and exit. Row 2: live options and the subtitle.
     function Dock({ sessionId }) {
-      const { lock, state, main, playing, running, holding, subtitle, error, vision } = useRuntime();
+      const { lock, state, main, background, playing, running, holding, subtitle, error, vision } = useRuntime();
       if (!lock.locked) return null;
       const disabled = !owns(lock);
       const busy = running || state === 'executing';
@@ -783,6 +801,7 @@ window.__ModuleLoader__.load({
       const voiced = lock.routeMode !== 'escort_only';
       return h('div', { className: 'sky dock' }, h('style', null, css),
         h('div', { className: 'row' }, h('span', { className: 'badge', 'data-tone': tone }, label),
+          background && !lock.paused && h('span', { className: 'badge', role: 'status' }, t('dockBackground')),
           h('strong', { title: lock.sessionId }, lock.sessionTitle || lock.sessionId),
           sessionId !== lock.sessionId && h('button', { type: 'button', onClick: () => skywingTabRuntime.open(lock.sessionId) }, t('backToSession')),
           h('button', { type: 'button', disabled, className: lock.paused ? 'push primary' : 'push', onClick: skywingTabRuntime.togglePause }, lock.paused ? t('resume') : t('pause')),

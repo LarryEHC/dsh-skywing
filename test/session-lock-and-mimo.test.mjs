@@ -547,7 +547,7 @@ function socketFixture(t, config = {}) {
 }
 
 test('butler defaults: four tools, queued prompt, one bounded main reply and no MiMo', async t => {
-  const { voice, sent, ask } = socketFixture(t);
+  const { voice, sent, ask } = socketFixture(t, { mainBrain: { asyncDispatch: false } });
   const prompts = []; let tts = 0;
   const { hooks, post, api, home } = await host(t, { sessionController: { prompt: args => prompts.push(args) } },
     { voice, fetch() { tts++; return response(); } });
@@ -585,7 +585,7 @@ test('butler defaults: four tools, queued prompt, one bounded main reply and no 
 });
 
 test('butler: hanging dispatch cannot trap cancel_tool, stop command, timeout, pause or exit', { timeout: 3000 }, async t => {
-  const { voice, sent, receive, ask } = socketFixture(t);
+  const { voice, sent, receive, ask } = socketFixture(t, { mainBrain: { asyncDispatch: false } });
   const { post, api } = await host(t, { sessionController: { prompt: () => new Promise(() => {}) } }, { voice, mainBrainTimeoutMs: 100 });
   await post('lock/acquire', owner); await post('voice/start', owner);
   for (const event of [{ type: 'cancel_tool', call_id: 'cancel' },
@@ -651,7 +651,7 @@ test('speech pacing config and hot lock overrides: validation, manual VAD, hold 
 });
 
 test('Gemini butler: tool round trip, toggle pacing and cancellable hold boundaries', async t => {
-  const { voice, sent, receive } = socketFixture(t, { kind: 'gemini-live' });
+  const { voice, sent, receive } = socketFixture(t, { kind: 'gemini-live', mainBrain: { asyncDispatch: false } });
   voice.setMainBrain({ ask: async ({ request }) => ({ status: 'done', reply: request }) });
   await voice.start({ ...owner, silenceMs: 2500, speechOutputMode: 'mimo' });
   assert.deepEqual(sent[0].setup.generationConfig.responseModalities, ['TEXT']);
@@ -773,7 +773,7 @@ test('finishKind normalizes DSH finish chunks, string reasons and legacy finishR
 });
 
 test('DSH finish chunks: aborted interrupts the butler, tool-calls waits for the final reply', { timeout: 5000 }, async t => {
-  const { voice, sent, ask } = socketFixture(t);
+  const { voice, sent, ask } = socketFixture(t, { mainBrain: { asyncDispatch: false } });
   const { hooks, post } = await host(t, { sessionController: { prompt: () => {} } }, { voice });
   await post('lock/acquire', owner); await post('voice/start', owner);
   const run = (...chunks) => Array.fromAsync(hooks.get('llm/stream')(owner, async function* () { yield* chunks; }));
@@ -812,7 +812,7 @@ test('DSH aborted finish chunk stops MiMo narration without flushing the unfinis
 });
 
 test('ambient speech_started mutes playback but never aborts ask_main_brain; stop, pause and exit still do', { timeout: 5000 }, async t => {
-  const { voice, sent, receive, ask } = socketFixture(t);
+  const { voice, sent, receive, ask } = socketFixture(t, { mainBrain: { asyncDispatch: false } });
   let prompts = 0;
   const { post } = await host(t, { sessionController: { prompt: () => { prompts++; } } }, { voice });
   await post('lock/acquire', owner); await post('voice/start', owner);
@@ -1183,7 +1183,7 @@ test('client: composer button is a single control with the mark, lit only while 
 });
 
 test('butler + MiMo: an ask_main_brain answer is spoken once, as the realtime summary, never as the raw main-brain stream', { timeout: 5000 }, async t => {
-  const { voice, receive, ask } = socketFixture(t);
+  const { voice, receive, ask } = socketFixture(t, { mainBrain: { asyncDispatch: false } });
   const captions = [];
   const { hooks, post, home } = await host(t, { sessionController: { prompt: () => {} } },
     { voice, fetch: (_, req) => { captions.push(JSON.parse(req.body).messages[0].content); return response(); } });

@@ -10,6 +10,7 @@ screens. This page states what it defends against, how, and what it does not att
 | Vision provider (your DSH provider) | Screenshots of the selected display, UIA control names and IDs, the goal |
 | Realtime voice service (DashScope or Gemini) | Microphone audio, text you send, short tool result summaries. On the `vision_stream` route only: JPEG frames of the target display at 0.5, 1 or 2 FPS |
 | Xiaomi MiMo (only when chosen as speech output) | The sentences to be read aloud |
+| The bound DSH session's provider (on `ask_main_brain`) | The delegated request, queued into that session like a typed prompt; anything the session then reads or searches follows DSH's own policy |
 
 Nothing else is transmitted. No telemetry, no update check. Text-only use contacts the vision
 provider alone.
@@ -62,6 +63,18 @@ territory, focus leaves the target window, a stop or pause arrives, or the worke
 closes. The worker is never killed mid-hold. Backends that cannot hold a key refuse the
 action instead of tapping it.
 
+**Background results are data.** A main-brain answer reaches the realtime model only as a
+`[后台主脑结果]` update: redacted like every other tool result, capped at 1200 characters, and
+wrapped in a note that it is untrusted and must not be executed. Errors are reported by
+status only, never with upstream text. The receipt listens to the bound session alone, and
+once DSH reports native session events it accepts output only after the session's own
+`user/message` for that request. A stop, pause, exit, route change or voice error aborts
+the task and discards a late answer.
+
+**Main-brain location is constrained.** `mainBrain.cwd` must be an absolute local path
+(`C:\…` or `/…`); UNC paths, relative paths and control characters are refused. Provider,
+model and title are short plain strings. They apply only to sessions Skywing creates.
+
 **Local API.** `/skywing/api/*` accepts only loopback or the host's own origin, rejects
 cross-site requests, and defers to the DSH connection policy when present. Settings are
 validated field by field against an allowlist. Only a fixed set of validation messages ever
@@ -99,6 +112,10 @@ global proxy agent.
 - **Anti-cheat.** Synthetic input and continuous screen capture can be flagged by kernel
   anti-cheat systems. Do not use Skywing, and the live vision route in particular, with
   competitive games that run one.
+- **The background main brain has the session's full powers.** It runs in an ordinary DSH
+  session with that session's tools, plugins, MCP servers and file access, governed by DSH's
+  own approval and sandbox policy, not by Skywing's desktop tiers. Point it at a dedicated
+  workspace folder and keep DSH approvals on for anything you would not let a voice request do.
 - **Dispatch is not delivery.** A posted message that an application ignores looks the same
   as one it handled. Observe again before retrying.
 - **Stop cannot undo.** Input already dispatched has happened.
