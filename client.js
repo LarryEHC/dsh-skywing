@@ -61,9 +61,11 @@ window.__ModuleLoader__.load({
       .sky-m2 .large button {padding:12px 18px} .sky-m2 .badge {border:1px solid var(--dsw-alias-border-l2);border-radius:24px;padding:3px 10px}
       .sky-m2 small {color:var(--dsw-alias-label-secondary)} .sky-m2 .feed {max-height:210px;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}
     `;
+    const originBase = () => (typeof location === 'object' && location?.origin && location.origin !== 'null' ? location.origin : '');
     async function api(path, value, signal) {
       const binary = value instanceof ArrayBuffer;
-      const response = await fetch(API + path, { method: value === undefined ? 'GET' : 'POST', signal,
+      const response = await fetch(originBase() + API + path, { method: value === undefined ? 'GET' : 'POST', signal,
+        credentials: 'same-origin',
         headers: { 'content-type': binary ? 'application/octet-stream' : 'application/json' },
         body: binary ? value : JSON.stringify(value) });
       if (!response.ok) {
@@ -74,8 +76,15 @@ window.__ModuleLoader__.load({
       }
       return response.json();
     }
-    const reason = (e, fallback) => e?.detail ? `${fallback}（${e.detail}）`
-      : e?.code === 'locked_by_other' ? 'Skywing 正在另一对话或标签页运行中。' : fallback;
+    const reason = (e, fallback) => {
+      if (e?.code === 'locked_by_other') return 'Skywing 正在另一对话或标签页运行中。';
+      if (e?.code === 'session_create_unavailable') return '当前界面尚未建立对话，请先点进一个对话后再开启 Skywing。';
+      if (e?.detail) return `${fallback}（${e.detail}）`;
+      if (e?.code) return `${fallback}（${e.code}${e.status ? ' · HTTP ' + e.status : ''}）`;
+      if (e?.status) return `${fallback}（HTTP ${e.status}）`;
+      if (e?.message && e.message !== 'Request rejected') return `${fallback}（${String(e.message).slice(0, 80)}）`;
+      return fallback;
+    };
     // Chromium creates an AudioContext outside a user gesture as suspended; resume before every use.
     const resume = ctx => ctx && ctx.state === 'suspended' ? Promise.resolve(ctx.resume?.()).catch(() => {}) : Promise.resolve();
 
@@ -257,7 +266,12 @@ window.__ModuleLoader__.load({
         if (type === 'desktop') update({ running: e.running });
         if (type === 'state') {
           update({ state: e.state });
-          if (e.state === 'error') { closeMic(); failed(); }
+          if (e.state === 'error') {
+            closeMic();
+            const last = snapshot.entries.at(-1);
+            const detail = last?.type === 'action' && typeof last.text === 'string' && last.text.startsWith('语音服务错误') ? last.text : '';
+            update({ error: detail || '语音服务连接异常，请检查网络、代理或凭据。' });
+          }
         }
         if (type === 'main_turn') update({ main: e.state });
         if (type === 'barge_in') { mic?.flush(); update({ main: 'idle' }); }
@@ -274,18 +288,23 @@ window.__ModuleLoader__.load({
           update({ entries, subtitle: entries.at(-1).text });
         }
       }
+      function ensureStream() {
+        if (typeof EventSource === 'undefined') return;
+        if (stream && stream.readyState !== 2) return;
+        if (stream) { try { stream.close(); } catch {} stream = undefined; }
+        stream = new EventSource(originBase() + API + 'events' + query, { withCredentials: true });
+        stream.onopen = () => { connected = true; update({ error: '' }); for (const finish of [...opened]) finish(true); };
+        stream.onerror = () => { connected = false; if (snapshot.lock.locked) update({ error: '正在重连 Skywing…' }); };
+        for (const type of ['lock', 'state', 'desktop', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'tts_audio']) {
+          stream.addEventListener(type, event => receive(type, JSON.parse(event.data)));
+        }
+      }
       return {
         init(context) {
           ctx = context;
-          if (typeof EventSource === 'undefined' || stream) return;
-          stream = new EventSource(API + 'events' + query);
-          stream.onopen = () => { connected = true; update({ error: '' }); for (const finish of [...opened]) finish(true); };
-          stream.onerror = () => { connected = false; update({ error: '正在重连 Skywing…' }); };
-          for (const type of ['lock', 'state', 'desktop', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'tts_audio']) {
-            stream.addEventListener(type, event => receive(type, JSON.parse(event.data)));
-          }
+          ensureStream();
           return () => {
-            connected = false; stream.close(); stream = undefined; closeMic();
+            connected = false; stream?.close(); stream = undefined; closeMic();
             for (const finish of [...opened]) finish(false);
             const old = audio; audio = undefined; void Promise.resolve(old?.close?.()).catch(() => {});
           };
@@ -302,11 +321,14 @@ window.__ModuleLoader__.load({
         },
         async start(sessionId, sessionTitle) {
           unlockAudio();
-          // An early click right after page load waits for the event stream instead of failing.
-          if (!await ready()) return failed();
+          ensureStream();
+          update({ error: '' });
+          // Wait briefly for SSE when connecting, but never block lock/acquire if SSE is still handshaking.
+          await ready(600);
           try {
             const result = await api(sessionId ? 'lock/acquire' : 'lock/create-and-acquire', { tabId: TAB_ID, sessionId, sessionTitle });
-            if (!sessionId) await open(result.sessionId);
+            if (result?.lock) bind(result.lock);
+            if (!sessionId && result?.sessionId) await open(result.sessionId);
           } catch (e) { failed(e); }
         },
         open, release: () => stop(), emergency: () => stop(true),
@@ -440,7 +462,6 @@ window.__ModuleLoader__.load({
       return h('span', { style: { display: 'inline-flex', gap: 3, alignItems: 'center' } },
         h('button', { type: 'button', style, disabled: !!disabled, title: label, 'aria-label': label,
           onClick: disabled ? undefined : active ? skywingTabRuntime.release : () => skywingTabRuntime.start(sessionId, title) }, active ? label : 'Skywing'),
-        !lock.locked && h('button', { type: 'button', title: '新建控屏对话', 'aria-label': '新建控屏对话', style, onClick: () => skywingTabRuntime.start() }, '+'),
         !lock.locked && error && h('small', { role: 'alert' }, error));
     }
     function Dock({ sessionId }) {
