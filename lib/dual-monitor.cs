@@ -335,7 +335,53 @@ public static class SkywingNative
     return result;
   }
 
-  public static object Capture(string id, int x, int y, int w, int h, int maxW, int maxH, bool guard)
+  // Thin translucent teal guides at 0.2 / 0.4 / 0.6 / 0.8 with small dark-backed edge labels, so a
+  // realtime model watching the stream can read normalized coordinates instead of guessing them.
+  // Drawn only on live vision frames; screenshots for the sub-brain and desktop_observe stay clean.
+  static readonly string[] RulerLabels = { "0.2", "0.4", "0.6", "0.8" };
+  public static void DrawRuler(Bitmap image)
+  {
+    int width = image.Width, height = image.Height;
+    if (width < 40 || height < 40)
+      return;
+    using (var g = Graphics.FromImage(image))
+    using (var pen = new Pen(Color.FromArgb(95, 45, 212, 191), 1))
+    using (var back = new SolidBrush(Color.FromArgb(170, 15, 23, 42)))
+    using (var ink = new SolidBrush(Color.FromArgb(235, 45, 212, 191)))
+    using (var font = new Font("Segoe UI", Math.Max(8f, Math.Min(width, height) / 48f), FontStyle.Bold, GraphicsUnit.Pixel))
+    {
+      g.TextRenderingHint = TextRenderingHint.AntiAlias;
+      for (int i = 0; i < RulerLabels.Length; i++)
+      {
+        int x = (int)Math.Round(width * (i + 1) / 5.0), y = (int)Math.Round(height * (i + 1) / 5.0);
+        g.DrawLine(pen, x, 0, x, height - 1);
+        g.DrawLine(pen, 0, y, width - 1, y);
+        SizeF size = g.MeasureString(RulerLabels[i], font);
+        var top = new RectangleF(x + 2, 1, size.Width, size.Height);
+        var left = new RectangleF(1, y + 2, size.Width, size.Height);
+        g.FillRectangle(back, top);
+        g.FillRectangle(back, left);
+        g.DrawString(RulerLabels[i], font, ink, top.Location);
+        g.DrawString(RulerLabels[i], font, ink, left.Location);
+      }
+    }
+  }
+
+  // Paints the ruler over a flat colour and returns a PNG. Pure and offscreen: used by tests.
+  public static string RulerPreview(int width, int height, int red, int green, int blue)
+  {
+    using (var image = new Bitmap(width, height, PixelFormat.Format32bppArgb))
+    using (var stream = new MemoryStream())
+    {
+      using (var g = Graphics.FromImage(image))
+        g.Clear(Color.FromArgb(red, green, blue));
+      DrawRuler(image);
+      image.Save(stream, ImageFormat.Png);
+      return Convert.ToBase64String(stream.GetBuffer(), 0, (int)stream.Length);
+    }
+  }
+
+  public static object Capture(string id, int x, int y, int w, int h, int maxW, int maxH, bool guard, bool grid = false)
   {
     var area = new Rectangle(x, y, w, h);
     Verify(id, area, false);
@@ -375,6 +421,8 @@ public static class SkywingNative
         ReleaseDC(IntPtr.Zero, screen);
       }
 
+      if (grid)
+        DrawRuler(dst);
       dst.Save(stream, JpegCodec, JpegOptions);
       return new
       {
@@ -894,6 +942,22 @@ public static class SkywingNative
     return focus != IntPtr.Zero && root != IntPtr.Zero && (focus == hwnd || focus == root || GetAncestor(focus, 2) == root);
   }
 
+  public static bool NearPoint(Point a, Point b, int tol)
+  {
+    return Math.Abs(a.X - b.X) <= tol && Math.Abs(a.Y - b.Y) <= tol;
+  }
+
+  // Mixed-DPI monitor layouts can land SetCursorPos a pixel or two off the requested point.
+  // Retry once, then report where the cursor really is so callers can check against that.
+  static bool MoveCursorTo(Point target, out Point landed)
+  {
+    bool moved = SetCursorPos(target.X, target.Y);
+    if (!moved || !NearPoint(CursorPosition(), target, 2))
+      moved = SetCursorPos(target.X, target.Y);
+    landed = CursorPosition();
+    return moved && NearPoint(landed, target, 2);
+  }
+
   static object Borrow(bool show, string id, Rectangle area, bool guard, IntPtr hwnd, Point p, Point to, string type, string button, int count, int delta, string text, int[] keys, int holdMs = 0)
   {
     for (int i = 0; i < 15 && Held(); i++)
@@ -912,7 +976,8 @@ public static class SkywingNative
     bool focusRestored = true, returnedCursor = false;
     try
     {
-      if (!SetCursorPos(p.X, p.Y) || CursorPosition() != p)
+      // Adopt the landed point: every later check compares against where the cursor really is.
+      if (!MoveCursorTo(p, out p) || !area.Contains(p))
         return Block("Cursor unavailable");
       if (type == "key" || type == "text")
       {
@@ -1003,11 +1068,23 @@ public static class SkywingNative
       else if (type == "click")
       {
         int down = button == "right" ? 8 : button == "middle" ? 32 : 2;
+        // Let Chromium hit-test the new cursor position, then hold each press briefly:
+        // HTML5 canvas and WebGL games often drop a zero-length down/up pair.
+        Thread.Sleep(12);
         for (int i = 0; i < count; i++)
         {
-          if (CursorPosition() != p || WindowFromPoint(p) != hwnd)
+          if (!NearPoint(CursorPosition(), p, 2) || !SameTopLevel(WindowFromPoint(p), hwnd, root))
             return Block("Click target changed");
-          Send(MouseEvent(down, 0), MouseEvent(down * 2, 0));
+          Send(MouseEvent(down, 0));
+          try
+          {
+            Thread.Sleep(28);
+          }
+          finally
+          {
+            Send(MouseEvent(down * 2, 0));
+          }
+          Thread.Sleep(12);
         }
       }
       else
@@ -1064,7 +1141,11 @@ public static class SkywingNative
         return Block("Empty chord");
       if (count > 3)
         return Block("Invalid click count");
-      if ((type == "text" || (type == "click" && count == 1 && (String.IsNullOrEmpty(button) || button == "left"))) && Uia(p, type, text, area, guard))
+      // Browser, WebView and Direct3D hosts expose a document, not the game's canvas, through UIA:
+      // an Invoke there "succeeds" without clicking anything. Send real input to those hosts.
+      bool ignoresPost = IgnoresPostedInput(ClassOf(hwnd)) || IgnoresPostedInput(ClassOf(GetAncestor(hwnd, 2)));
+      bool uiaClick = type == "click" && count == 1 && (String.IsNullOrEmpty(button) || button == "left") && !ignoresPost;
+      if ((type == "text" || uiaClick) && Uia(p, type, text, area, guard))
         result = Ok("uia");
       else
       {

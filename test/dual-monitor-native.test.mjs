@@ -161,3 +161,70 @@ ConvertTo-Json -Compress @(
   assert.doesNotMatch(paint, /new Font\(/, 'the label font is created once per overlay');
   assert.match(between('public void Draw(', 'protected override void OnPaint'), /scale = DpiScale\(p\);\s+Size = CursorSize\(label, font, scale\);/);
 });
+
+test('browser and Direct3D hosts skip UIA for clicks so web-game clicks reach real input; Win32 and text keep UIA', () => {
+  const act = between('public static object Act(', '\n}');
+  assert.match(act, /bool ignoresPost = IgnoresPostedInput\(ClassOf\(hwnd\)\) \|\| IgnoresPostedInput\(ClassOf\(GetAncestor\(hwnd, 2\)\)\);/);
+  assert.match(act, /bool uiaClick = type == "click" && count == 1 && \(String\.IsNullOrEmpty\(button\) \|\| button == "left"\) && !ignoresPost;/);
+  assert.match(act, /if \(\(type == "text" \|\| uiaClick\) && Uia\(p, type, text, area, guard\)\)/);
+  // The UIA attempt comes before the posted/borrowed path, which still decides with the pinned postable line.
+  assert.ok(act.indexOf('uiaClick') < act.indexOf('bool postable = type == "scroll"'));
+});
+
+test('flash-borrow tolerates 2 px DPI landing and holds web-game clicks long enough for canvas hit-testing', () => {
+  const borrow = between('static object Borrow(', 'public static object Act(');
+  assert.match(borrow, /if \(!MoveCursorTo\(p, out p\) \|\| !area\.Contains\(p\)\)\s+return Block\("Cursor unavailable"\);/);
+  assert.doesNotMatch(borrow, /if \(!SetCursorPos\(p\.X, p\.Y\) \|\| CursorPosition\(\) != p\)/);
+  const click = borrow.slice(borrow.indexOf('else if (type == "click")'), borrow.indexOf('return Block("Unsupported action")'));
+  assert.match(click, /Thread\.Sleep\(12\);\s+for \(int i = 0; i < count; i\+\+\)/);
+  assert.match(click, /if \(!NearPoint\(CursorPosition\(\), p, 2\) \|\| !SameTopLevel\(WindowFromPoint\(p\), hwnd, root\)\)\s+return Block\("Click target changed"\);/);
+  assert.match(click, /Send\(MouseEvent\(down, 0\)\);\s+try\s+\{\s+Thread\.Sleep\(28\);\s+\}\s+finally\s+\{\s+Send\(MouseEvent\(down \* 2, 0\)\);\s+\}\s+Thread\.Sleep\(12\);/);
+  assert.doesNotMatch(click, /Send\(MouseEvent\(down, 0\), MouseEvent\(down \* 2, 0\)\)/, 'no zero-length press');
+  const move = between('static bool MoveCursorTo(', 'static object Borrow(');
+  assert.match(move, /bool moved = SetCursorPos\(target\.X, target\.Y\);\s+if \(!moved \|\| !NearPoint\(CursorPosition\(\), target, 2\)\)\s+moved = SetCursorPos\(target\.X, target\.Y\);\s+landed = CursorPosition\(\);\s+return moved && NearPoint\(landed, target, 2\);/);
+  assert.match(source, /public static bool NearPoint\(Point a, Point b, int tol\)\s+\{\s+return Math\.Abs\(a\.X - b\.X\) <= tol && Math\.Abs\(a\.Y - b\.Y\) <= tol;/);
+});
+
+test('capture paints the coordinate ruler only on request and the helper disposes its GDI objects', () => {
+  assert.match(source, /public static object Capture\(string id, int x, int y, int w, int h, int maxW, int maxH, bool guard, bool grid = false\)/);
+  const capture = between('public static object Capture(', 'static IntPtr overlayHandle;');
+  assert.match(capture, /if \(grid\)\s+DrawRuler\(dst\);\s+dst\.Save\(stream, JpegCodec, JpegOptions\);/);
+  const ruler = between('public static void DrawRuler(', 'public static string RulerPreview(');
+  assert.match(ruler, /using \(var pen = new Pen\(Color\.FromArgb\(95, 45, 212, 191\), 1\)\)/);
+  for (const part of ['using (var g = Graphics.FromImage(image))', 'using (var back = new SolidBrush(', 'using (var ink = new SolidBrush(', 'using (var font = new Font(']) assert.ok(ruler.includes(part), part);
+  assert.match(source, /RulerLabels = \{ "0\.2", "0\.4", "0\.6", "0\.8" \}/);
+});
+
+// Pure helpers only: NearPoint math and the ruler painted onto an offscreen bitmap. No capture, no input.
+test('NearPoint tolerance and the offscreen ruler artwork', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  const script = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes,WindowsBase
+Add-Type -Path $env:SKYWING_CS -ReferencedAssemblies System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes,WindowsBase
+$p = { param($x, $y) New-Object System.Drawing.Point -ArgumentList $x, $y }
+$near = @(
+  [SkywingNative]::NearPoint((& $p 10 10), (& $p 12 8), 2),
+  [SkywingNative]::NearPoint((& $p 10 10), (& $p 13 10), 2),
+  [SkywingNative]::NearPoint((& $p 10 10), (& $p 10 7), 2),
+  [SkywingNative]::NearPoint((& $p -5 -5), (& $p -5 -5), 0)
+)
+ConvertTo-Json -Compress @{ near = $near; big = [SkywingNative]::RulerPreview(200, 100, 255, 255, 255); tiny = [SkywingNative]::RulerPreview(30, 30, 255, 255, 255) }`;
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...process.env, SKYWING_CS: path }, encoding: 'utf8', windowsHide: true, timeout: 60000,
+  });
+  const r = JSON.parse(out.trim().split(/\r?\n/).at(-1));
+  assert.deepEqual(r.near, [true, false, false, true]);
+  const big = decodePng(Buffer.from(r.big, 'base64')), tiny = decodePng(Buffer.from(r.tiny, 'base64'));
+  const white = [255, 255, 255];
+  const teal = ([red, green, blue]) => red < 220 && green > red + 30 && blue > red + 30;
+  // Vertical guides at 0.2 / 0.4 / 0.6 / 0.8 of 200 px, horizontal ones at 0.2..0.8 of 100 px: translucent teal.
+  for (const x of [40, 80, 120, 160]) assert.ok(teal(big.at(x, 70)), `vertical guide at x=${x}: ${big.at(x, 70)}`);
+  for (const y of [20, 40, 60, 80]) assert.ok(teal(big.at(190, y)), `horizontal guide at y=${y}: ${big.at(190, y)}`);
+  // Between the guides the frame is untouched, so the picture stays readable.
+  for (const [x, y] of [[30, 70], [100, 50], [190, 90], [60, 30]]) assert.deepEqual(big.at(x, y), white, `${x},${y}`);
+  // Dark-backed labels sit on the top and left edges beside each guide.
+  assert.ok(big.at(43, 2)[0] < 160, `top label backing: ${big.at(43, 2)}`);
+  assert.ok(big.at(2, 23)[0] < 160, `left label backing: ${big.at(2, 23)}`);
+  // Thumbnails too small for a legible ruler stay clean.
+  for (let x = 0; x < 30; x++) assert.deepEqual(tiny.at(x, 15), white);
+});

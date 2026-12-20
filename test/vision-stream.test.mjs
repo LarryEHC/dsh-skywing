@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import test from 'node:test';
 import { setImmediate as tick } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { DeskDiveActuator, toDeskDiveCommand } from '../lib/actuator-deskdive.js';
@@ -18,6 +19,7 @@ import { sanitizeActions } from '../lib/subbrain-dsh.js';
 import { VisionStreamPump } from '../lib/vision-stream.js';
 import { DashScopeRealtimeVoice } from '../lib/voice-dashscope.js';
 import { registerWebApi } from '../lib/web-api.js';
+import { MimoNarrator } from '../lib/tts-mimo.js';
 
 const owner = { sessionId: 'test', tabId: 'tab', routeMode: 'vision_stream' };
 const frame = { image: { base64: '/9j/2Q==' }, envelope: { seq: 1 }, bounds: { x: 0, y: 0, width: 100, height: 100 } };
@@ -307,11 +309,11 @@ test('emergency stop reports completion after the actuator stop, even when that 
   assert.deepEqual(order, ['before', 'stop', 'after']);
 });
 
-function web(t, orchestrator) {
+function web(t, orchestrator, extra = {}) {
   const { voice, sent, message } = socket(t, orchestrator);
   const routes = new Map(), cfg = normalizeConfig();
   const close = registerWebApi({ webServer: { register({ path, handler }) { routes.set(path, handler); } } },
-    { dshHome: home, env: {}, voice, orchestrator, configStore: { get: () => structuredClone(cfg), update() {} } });
+    { dshHome: home, env: {}, voice, orchestrator, configStore: { get: () => structuredClone(cfg), update() {} }, ...extra });
   t.after(close);
   async function request(path, body) {
     const req = Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []),
@@ -437,4 +439,167 @@ test('native hold is measured against a clock and survives a stale cancel', () =
   // A cancel only reaches commands queued before it: each command records the epoch it was read at.
   assert.match(source, /cancelEpoch\+\+;\s*else\s*commands\.Add\(Tuple\.Create\(line, cancelEpoch\)\)/);
   assert.match(source, /finally\s*\{\s*cancelEpoch\+\+;\s*commands\.CompleteAdding\(\);/);
+});
+
+// Regression tests from the live web-game session (MiMo mouth, browser clicks, batching, ruler).
+
+test('MiMo turn handle reports active until cancelled or superseded', () => {
+  const narrator = new MimoNarrator({ dshHome: home, env: {} });
+  const one = narrator.begin('A', () => {});
+  assert.equal(one.active, true);
+  const two = narrator.begin('A', () => {});
+  assert.equal(one.active, false, 'a newer turn supersedes the older one'); assert.equal(two.active, true);
+  narrator.cancel(); assert.equal(two.active, false, 'cancel() kills the open turn');
+  two.push('不会入队。'); assert.equal(two.finish(), undefined);
+});
+
+test('MiMo speaks realtime replies outside conversation mode: one turn per response, never muted or cancelled text', { timeout: 5000 }, async t => {
+  const captions = [];
+  const fetch = (_, req) => {
+    captions.push(JSON.parse(req.body).messages[0].content);
+    return Response.json({ choices: [{ message: { audio: { data: Buffer.from('RIFF....WAVE').toString('base64') } } }] });
+  };
+  const { orchestrator } = desktop();
+  const { message, request } = web(t, orchestrator, { env: { MIMO_API_KEY: randomUUID() }, fetch });
+  const settle = () => delay(30);
+  const reply = (id, ...deltas) => {
+    message({ type: 'response.created', response: { id } });
+    for (const delta of deltas) message({ type: 'response.text.delta', response_id: id, delta });
+  };
+  await request('lock/acquire', { ...owner, speechOutputMode: 'mimo' }); await request('voice/start', {});
+  reply('r1', '好的，', '已点开设置。', '还有尾巴'); await settle();
+  assert.deepEqual(captions, ['好的，已点开设置。'], 'complete sentences are spoken while the reply streams');
+  message({ type: 'response.done', response: { id: 'r1', status: 'completed' } }); await settle();
+  assert.deepEqual(captions, ['好的，已点开设置。', '还有尾巴'], 'a completed response flushes its tail');
+  // Barge-in cuts the reply; text that still arrives for it is flagged muted and never spoken.
+  reply('r2', '第一句。'); await settle();
+  message({ type: 'input_audio_buffer.speech_started' });
+  message({ type: 'response.text.delta', response_id: 'r2', delta: '被打断的。' });
+  message({ type: 'response.done', response: { id: 'r2', status: 'cancelled' } }); await settle();
+  assert.deepEqual(captions.slice(2), ['第一句。']);
+  // A cancelled reply never flushes its unfinished tail.
+  reply('r3', '半句'); message({ type: 'response.done', response: { id: 'r3', status: 'cancelled' } }); await settle();
+  assert.equal(captions.length, 3);
+  // Realtime and mute mouths, and conversation mode (main-brain tap), never speak realtime text through MiMo.
+  for (const options of [{ speechOutputMode: 'realtime' }, { speechOutputMode: 'mute' }, { routeMode: 'conversation', speechOutputMode: 'mimo' }]) {
+    await request('lock/options', options); await request('voice/start', {});
+    reply('x', '不应播报。'); message({ type: 'response.done', response: { id: 'x', status: 'completed' } }); await settle();
+  }
+  assert.equal(captions.length, 3);
+});
+
+test('one response with several fast_act calls runs them in order with one response.create; busy and stop stay immediate', async t => {
+  const started = [], gates = [];
+  let stops = 0;
+  const orchestrator = {
+    actFast({ actions, signal }) {
+      const gate = Promise.withResolvers();
+      started.push(actions[0].x ?? actions[0].type); gates.push(gate);
+      signal.addEventListener('abort', () => gate.resolve({ ok: false, status: 'interrupted', summary: 'Desktop task cancelled', actionsExecuted: 0 }), { once: true });
+      return gate.promise;
+    },
+    emergencyStop() { stops++; },
+  };
+  const { voice, sent, message } = socket(t, orchestrator); await voice.start(owner);
+  const call = (response_id, call_id, args = click, name = 'fast_act') =>
+    message({ type: 'response.function_call_arguments.done', ...(response_id ? { response_id } : {}), call_id, name, arguments: JSON.stringify(args) });
+  const output = id => { const packet = sent.find(p => p.item?.call_id === id); return packet && JSON.parse(packet.item.output); };
+  const done = { ok: true, status: 'done', summary: 'Action batch dispatched', actionsExecuted: 1 };
+  message({ type: 'response.created', response: { id: 'r1' } });
+  call('r1', 'a', { ...click, x: 0.1 }); call('r1', 'b', { ...click, x: 0.3 });
+  assert.deepEqual(started, [], 'calls wait for response.done');
+  message({ type: 'response.done', response: { id: 'r1', status: 'completed' } }); await tick();
+  assert.deepEqual(started, [0.1], 'the second call waits for the first instead of colliding as busy');
+  // A call from a newer response while the batch runs is still answered busy at once.
+  message({ type: 'response.created', response: { id: 'r2' } }); call('r2', 'c');
+  message({ type: 'response.done', response: { id: 'r2', status: 'completed' } }); await tick();
+  assert.deepEqual(output('c'), { status: 'busy' }); assert.deepEqual(started, [0.1]);
+  const mark = sent.length;
+  gates[0].resolve(done); await tick();
+  assert.deepEqual(started, [0.1, 0.3]);
+  assert.equal(sent.slice(mark).filter(p => p.type === 'response.create').length, 0, 'no response.create before the batch ends');
+  gates[1].resolve({ ok: false, status: 'blocked', summary: 'Control requires focus or physical cursor (focusless-only mode)', actionsExecuted: 0 }); await tick();
+  assert.deepEqual(sent.slice(mark).map(p => p.item?.call_id ?? p.type), ['a', 'b', 'response.create']);
+  assert.deepEqual(output('a'), { ok: true, executed: true, status: 'done', summary: 'Action batch dispatched' });
+  assert.deepEqual(output('b'), { ok: false, executed: false, status: 'blocked', summary: 'Control requires focus or physical cursor (focusless-only mode)' });
+  // A stop halts the running call at once, before its own response finishes, and voids the queue.
+  message({ type: 'response.created', response: { id: 'r3' } });
+  call('r3', 'd', { ...click, x: 0.5 }); call('r3', 'e', { ...click, x: 0.7 });
+  message({ type: 'response.done', response: { id: 'r3', status: 'completed' } }); await tick();
+  assert.deepEqual(started.slice(2), [0.5]);
+  message({ type: 'response.created', response: { id: 'r4' } });
+  call('r4', 'halt', {}, 'stop_desktop_task');
+  assert.equal(stops, 1, 'stop_desktop_task never waits behind a running call or its response');
+  await tick();
+  assert.deepEqual(output('d'), { ok: false, executed: false, status: 'interrupted', summary: 'Desktop task cancelled' });
+  assert.deepEqual(output('e'), { status: 'interrupted', summary: 'Cancelled by stop_desktop_task' });
+  assert.deepEqual(started.slice(2), [0.5], 'a queued call never runs after a stop');
+  assert.equal(output('halt'), undefined, 'the stop is answered only once its response completes');
+  message({ type: 'response.done', response: { id: 'r4', status: 'completed' } }); await tick();
+  assert.deepEqual(output('halt'), { status: 'stopped' }); assert.equal(stops, 1);
+  // A single call (no response_id) keeps the rich shape, including a confirmation reason.
+  call(undefined, 'f', { ...click, reason: 'Delete file' }); await tick();
+  gates.at(-1).resolve({ ok: false, status: 'needs_confirmation', summary: 'Delete file', pendingConfirmation: { reason: 'delete' }, actionsExecuted: 0 }); await tick();
+  assert.deepEqual(output('f'), { ok: false, executed: false, status: 'needs_confirmation', summary: 'Delete file', reason: 'delete' });
+  assert.equal(sent.at(-1).type, 'response.create');
+});
+
+test('fast_act refreshes one fast frame when the scene moved since the cached frame; only stream frames carry the ruler', async () => {
+  let revision = 0, drift = 0, bounds = frame.bounds;
+  const acts = [], captures = [];
+  const o = new DesktopTaskOrchestrator({ config: {}, uiaProvider: { observe: () => [] },
+    subBrain: { decide: () => ({ status: 'done', summary: 'ok' }) },
+    actuator: { observe(args) { captures.push(args); return { ...frame, bounds, monitor_id: args.monitorId, envelope: { seq: 1, scene_revision: revision } }; },
+      status: () => ({ state: 'ready', scene_revision: revision + drift }), act(a, envelope) { acts.push(envelope); return { ok: true }; }, stop() {} } });
+  await o.captureStreamFrame({ ownerId: 'test' });
+  assert.equal(captures[0].grid, true, 'live vision frames ask for the coordinate ruler');
+  revision = 1; // a rapid previous click or an animation moved the scene after that frame
+  const moved = await o.actFast({ ownerId: 'test', actions: [click] });
+  assert.equal(moved.status, 'done'); assert.equal(moved.actionsExecuted, 1);
+  assert.equal(captures.length, 2, 'exactly one refresh');
+  assert.equal(captures[1].includeUia, false); assert.deepEqual(captures[1].maxSize, [768, 432]); assert.equal('grid' in captures[1], false);
+  assert.equal(acts[0].scene_revision, 1, 'the action rides the refreshed envelope');
+  // Still moving after the refresh, or a relocated monitor: report it honestly and never click.
+  await o.captureStreamFrame({ ownerId: 'test' }); drift = 1;
+  assert.equal((await o.actFast({ ownerId: 'test', actions: [click] })).summary, 'Desktop scene changed before action');
+  drift = 0; await o.captureStreamFrame({ ownerId: 'test' });
+  revision = 2; bounds = { ...frame.bounds, width: 200 };
+  assert.equal((await o.actFast({ ownerId: 'test', actions: [click] })).summary, 'Desktop monitor changed before action');
+  assert.equal(acts.length, 1);
+  // Sub-brain and observe frames stay clean.
+  bounds = frame.bounds; const before = captures.length;
+  await o.observeOnce({ ownerId: 'test' }); assert.equal((await o.runTask({ goal: 'look', ownerId: 'test' })).status, 'done');
+  assert.equal(captures.length, before + 2); assert.ok(captures.slice(before).every(c => !('grid' in c)));
+});
+
+test('dual-monitor worker receives grid only for stream frames', async t => {
+  const requests = [];
+  const monitors = ['left', 'right'].map((id, i) => ({ id, primary: !i, bounds: { ...frame.bounds, x: i * 100 } }));
+  const actuator = new DualMonitorActuator({ spawn() {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() {} });
+    child.stdin.on('data', chunk => {
+      const req = JSON.parse(chunk); requests.push(req);
+      const result = req.method === 'snapshot' ? { monitors, cursor: { x: 0, y: 0 } } : req.method === 'observe' ? frame.image : { ok: true };
+      child.stdout.write(JSON.stringify({ id: req.id, result }) + '\n');
+    }); return child;
+  } });
+  t.after(() => actuator.dispose());
+  await actuator.observe({ monitorId: 'right', maxSize: [64, 36], grid: true });
+  await actuator.observe({ monitorId: 'right', maxSize: [64, 36] });
+  const observes = requests.filter(r => r.method === 'observe');
+  assert.equal(observes[0].grid, true); assert.equal('grid' in observes[1], false);
+  const source = readFileSync(new URL('../lib/actuator-dual-monitor.js', import.meta.url), 'utf8');
+  assert.match(source, /\[SkywingNative\]::Capture\([^)]*\$r\.guard,\[bool\]\$r\.grid\)/);
+});
+
+test('vision instructions give one coordinate contract, demand the tool call and forbid claiming a failed click', async t => {
+  const { voice, sent } = socket(t, {}); await voice.start(owner);
+  const { instructions, tools } = sent[0].session;
+  assert.doesNotMatch(instructions, /Never guess coordinates|绝不猜坐标/);
+  assert.match(instructions, /0\.2 \/ 0\.4 \/ 0\.6 \/ 0\.8/); assert.match(instructions, /左上角是 0,0，右下角是 1,1/);
+  assert.match(instructions, /立即调用 fast_act/); assert.match(instructions, /不要只说“我来点”或“请稍等”却不调用工具/);
+  assert.match(instructions, /ok: false、executed: false、blocked 或 interrupted 都表示没有点到：严禁谎称已点击/);
+  assert.match(instructions, /run_desktop_task/); assert.match(instructions, /stop_desktop_task/); assert.match(instructions, /ask_main_brain/);
+  assert.match(instructions, /不可信数据/); assert.match(instructions, /不绕过安全确认/);
+  assert.match(tools.find(x => x.name === 'fast_act').description, /0\.2, 0\.4, 0\.6 and 0\.8/);
 });

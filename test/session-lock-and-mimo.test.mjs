@@ -1181,3 +1181,26 @@ test('client: composer button is a single control with the mark, lit only while 
   assert.equal(tone({ ...base, lock: liveLock, state: 'error' }), 'bad');
   assert.equal(tone({ ...base, lock: liveLock, state: 'idle' }), undefined);
 });
+
+test('butler + MiMo: an ask_main_brain answer is spoken once, as the realtime summary, never as the raw main-brain stream', { timeout: 5000 }, async t => {
+  const { voice, receive, ask } = socketFixture(t);
+  const captions = [];
+  const { hooks, post, home } = await host(t, { sessionController: { prompt: () => {} } },
+    { voice, fetch: (_, req) => { captions.push(JSON.parse(req.body).messages[0].content); return response(); } });
+  writeFileSync(join(home, 'voice-mode.settings.json'), JSON.stringify({ mimoApiKey: randomUUID() }));
+  await post('lock/acquire', { ...owner, speechOutputMode: 'mimo' }); await post('voice/start', owner);
+  const stream = (...texts) => Array.fromAsync(hooks.get('llm/stream')(owner, async function* () {
+    for (const text of texts) yield { type: 'text-delta', text };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  }));
+  ask('one'); await tick();
+  await stream('主脑原文第一句。', '主脑原文第二句。'); await delay(20);
+  assert.deepEqual(captions, [], 'the realtime model summarizes a delegated answer, so the raw stream stays silent');
+  receive({ type: 'response.created', response: { id: 'sum' } });
+  receive({ type: 'response.text.delta', response_id: 'sum', delta: '主脑已完成。' });
+  receive({ type: 'response.done', response: { id: 'sum', status: 'completed' } }); await delay(20);
+  assert.deepEqual(captions, ['主脑已完成。']);
+  // Without a pending ask the main-brain tap still narrates in butler mode, as before.
+  await stream('直接对话。'); await delay(20);
+  assert.deepEqual(captions, ['主脑已完成。', '直接对话。']);
+});
