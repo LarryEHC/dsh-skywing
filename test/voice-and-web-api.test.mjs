@@ -232,3 +232,22 @@ test('zero-build DSH client registers Chinese-first bundle and settings slots', 
   assert.equal(slots[1].name, 'settings.section'); assert.equal(slots[1].id, 'skywing'); assert.equal(slots[1].order, 65);
   assert.equal(slots[1].label(), 'Skywing 控屏与语音');
 });
+
+test('dashscopeApiKey and geminiApiKey coexist independently and credentialStatuses reports both', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'skywing-dual-cred-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  saveKey(dir, 'fake-dashscope-key', 'dashscopeApiKey');
+  saveKey(dir, 'fake-gemini-key', 'geminiApiKey');
+  const voice = new DashScopeRealtimeVoice({
+    dshHome: dir,
+    home: dir,
+    env: {},
+    toml: join(dir, 'missing.toml'),
+    config: () => ({ kind: 'gemini-live', model: 'gemini-4-live' }),
+  });
+  const both = voice.credentialStatuses();
+  assert.equal(both.dashscope.configured, true);
+  assert.equal(both.dashscope.source, 'secrets');
+  assert.equal(both.gemini.configured, true);
+  assert.equal(both.gemini.source, 'secrets');
+});

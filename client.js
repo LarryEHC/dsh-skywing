@@ -13,7 +13,10 @@ window.__ModuleLoader__.load({
       uia: '启用 UIA 控件定位', batch: '每批最多动作', steps: '默认最大步数', path: 'DeskDive 程序路径',
       save: '保存', discard: '撤销改动', saved: '已保存，下次任务或连接生效，无需重启 DSH。', error: '操作失败，请检查配置和连接。', loading: '正在读取…',
       kind: '语音服务', region: '区域', workspace: '工作空间 ID', speaker: '音色', audioOnly: '仅音频输入（不传屏幕画面）', proxy: 'HTTP 代理（可选）',
-      detected: '已检测 ••••', empty: '未检测到', key: 'API Key（留空保留）', start: '开启实时语音控屏', stop: '停止语音', emergency: '一键急停',
+      detected: '已检测 ••••', empty: '未检测到', key: 'API Key（留空保留）',
+      keyDashscope: '阿里云百炼 API Key（独立保存，不影响 Gemini）', keyGemini: 'Google Gemini API Key（独立保存，不影响百炼）',
+      credDashscope: '百炼 Key', credGemini: 'Gemini Key',
+      start: '开启实时语音控屏', stop: '停止语音', emergency: '一键急停',
       privacy: '开启后会发送麦克风音频、任务结果与所请求的窗口标签给语音服务。控屏小脑另行接收截图。',
       mutex: '桌面锁', busy: '使用中', idle: '空闲', running: '已启动', off: '未启动', on: '已启用', unsupported: '不可用', test: '测试连接（仅握手）',
       connecting: '连接中', listening: '聆听中', speaking: '播报中', executing: '执行中', failure: '连接异常', send: '发送文字', user: '我', assistant: '助手', action: '动作',
@@ -29,7 +32,10 @@ window.__ModuleLoader__.load({
       uia: 'Enable UIA targeting', batch: 'Max batch actions', steps: 'Default max steps', path: 'DeskDive executable',
       save: 'Save', discard: 'Discard', saved: 'Saved for the next task or connection. No DSH restart required.', error: 'Request failed. Check settings and connection.', loading: 'Loading…',
       kind: 'Voice provider', region: 'Region', workspace: 'Workspace ID', speaker: 'Voice', audioOnly: 'Audio input only (no screen frames)', proxy: 'HTTP proxy (optional)',
-      detected: 'Detected ••••', empty: 'Not detected', key: 'API key (blank to keep)', start: 'Start voice control', stop: 'Stop voice', emergency: 'Emergency stop',
+      detected: 'Detected ••••', empty: 'Not detected', key: 'API key (blank to keep)',
+      keyDashscope: 'DashScope API key (stored separately from Gemini)', keyGemini: 'Gemini API key (stored separately from DashScope)',
+      credDashscope: 'DashScope key', credGemini: 'Gemini key',
+      start: 'Start voice control', stop: 'Stop voice', emergency: 'Emergency stop',
       privacy: 'Voice sends microphone audio, task results and requested window labels to the voice service. The desktop model separately receives screenshots.',
       mutex: 'Desktop lock', busy: 'Busy', idle: 'Idle', running: 'Running', off: 'Inactive', on: 'Enabled', unsupported: 'Unavailable', test: 'Test connection (handshake only)',
       connecting: 'Connecting', listening: 'Listening', speaking: 'Speaking', executing: 'Executing', failure: 'Connection error', send: 'Send text', user: 'You', assistant: 'Assistant', action: 'Action',
@@ -118,10 +124,10 @@ window.__ModuleLoader__.load({
 
     function Panel({ t }) {
       const [tab, setTab] = useState('desktop'), [data, setData] = useState(), [patch, setPatch] = useState({});
-      const [secret, setSecret] = useState(''), [notice, notify] = useState(''), [status, setStatus] = useState({});
+      const [secrets, setSecrets] = useState({ dashscope: '', gemini: '' }), [notice, notify] = useState(''), [status, setStatus] = useState({});
       const [state, setState] = useState('idle'), [entries, setEntries] = useState([]), [utterance, setUtterance] = useState('');
       const mic = useRef(), feed = useRef(), live = useRef(false);
-      const dirty = !!secret || !!Object.keys(patch).length;
+      const dirty = !!secrets.dashscope || !!secrets.gemini || !!Object.keys(patch).length;
       const failed = () => notify(t('error'));
       const load = () => api('config').then(setData).catch(failed);
       function release() { const m = mic.current; mic.current = null; m?.close(); return m; }
@@ -177,10 +183,11 @@ window.__ModuleLoader__.load({
       if (!data) return h('div', null, notice || t('loading'), notice && button(t('retry'), load));
       const value = (group, key) => patch[group]?.[key] ?? data.config[group][key] ?? '';
       const gemini = value('voice', 'kind') === kinds[1];
-      const cred = patch.voice?.kind && patch.voice.kind !== data.config.voice.kind ? {} : data.voiceCredentialStatus;
+      const dsCred = data.voiceCredentials?.dashscope ?? (data.config.voice.kind === kinds[0] ? data.voiceCredentialStatus : {});
+      const gmCred = data.voiceCredentials?.gemini ?? (data.config.voice.kind === kinds[1] ? data.voiceCredentialStatus : {});
+      const cred = gemini ? gmCred : dsCred;
       function change(group, key, val) {
         notify('');
-        if (key === 'kind') setSecret('');
         setPatch(prev => ({ ...prev, [group]: { ...prev[group], [key]: val,
           ...(key === 'kind' && { model: presets[kinds.indexOf(val)][0] }), ...(key === 'provider' && { model: data.models[val]?.[0]?.id ?? '' }) } }));
       }
@@ -193,10 +200,13 @@ window.__ModuleLoader__.load({
       }
       const toggle = (label, group, key) => h('label', { className: 'row' }, h('input', { type: 'checkbox', checked: value(group, key), onChange: e => change(group, key, e.target.checked) }), t(label));
       const number = (label, key, max) => field(label, 'subBrain', key, null, false, { type: 'number', min: 1, max, onChange: e => change('subBrain', key, Number(e.target.value)) });
-      const reset = () => { setPatch({}); setSecret(''); notify(''); };
+      const reset = () => { setPatch({}); setSecrets({ dashscope: '', gemini: '' }); notify(''); };
       const save = async () => {
         try {
-          const result = await api('config', { config: patch, ...(secret && { [gemini ? 'geminiApiKey' : 'dashscopeApiKey']: secret }) });
+          const body = { config: patch };
+          if (secrets.dashscope.trim()) body.dashscopeApiKey = secrets.dashscope.trim();
+          if (secrets.gemini.trim()) body.geminiApiKey = secrets.gemini.trim();
+          const result = await api('config', body);
           setData({ ...data, ...result }); reset(); notify(t('saved'));
         } catch { failed(); }
       };
@@ -213,13 +223,23 @@ window.__ModuleLoader__.load({
           field('effort', 'subBrain', 'reasoningEffort', ['none', 'low', 'medium', 'high']), field('safety', 'safety', 'mode', ['tiered', 'step-confirm', 'unrestricted']),
           field('monitor', 'actuator', 'defaultMonitorId', [{ id: '', name: t('all') }, '\\\\.\\DISPLAY1', '\\\\.\\DISPLAY2']), toggle('uia', 'uia', 'enabled'),
           number('batch', 'maxBatchActions', 10), number('steps', 'defaultMaxSteps', 50), field('path', 'actuator', 'binaryPath')),
+        tab === 'voice' && h('div', { className: 'row' },
+          h('span', { className: 'badge' }, `${t('credDashscope')}: ${dsCred?.configured ? `${t('detected')} · ${dsCred.source}` : t('empty')}`),
+          h('span', { className: 'badge' }, `${t('credGemini')}: ${gmCred?.configured ? `${t('detected')} · ${gmCred.source}` : t('empty')}`)),
         tab === 'voice' && h('article', { className: 'fields' },
           field('kind', 'voice', 'kind', [{ id: kinds[0], name: 'DashScope · Qwen Omni' }, { id: kinds[1], name: 'Gemini Live' }]),
           field('model', 'voice', 'model', presets[Number(gemini)], true),
           gemini ? field('proxy', 'voice', 'proxyUrl', null, false, { placeholder: 'http://127.0.0.1:18002' }) : field('region', 'voice', 'region', ['beijing', 'singapore']),
-          !gemini && field('workspace', 'voice', 'workspaceId', null, false, { type: 'password', autoComplete: 'new-password', placeholder: t(cred.workspaceIdConfigured ? 'detected' : 'empty') }),
+          !gemini && field('workspace', 'voice', 'workspaceId', null, false, { type: 'password', autoComplete: 'new-password', placeholder: t(dsCred?.workspaceIdConfigured ? 'detected' : 'empty') }),
           !gemini && field('speaker', 'voice', 'voice', ['Tina', 'Cherry', 'Ethan']), toggle('audioOnly', 'voice', 'audioOnly'),
-          h('label', null, t('key'), h('input', { type: 'password', autoComplete: 'new-password', value: secret, placeholder: cred.configured ? `${t('detected')} · ${cred.source}` : t('empty'), onChange: e => setSecret(e.target.value) }))),
+          h('label', null, t(gemini ? 'keyGemini' : 'keyDashscope'),
+            h('input', {
+              type: 'password',
+              autoComplete: 'new-password',
+              value: gemini ? secrets.gemini : secrets.dashscope,
+              placeholder: cred?.configured ? `${t('detected')} · ${cred.source}` : t('empty'),
+              onChange: e => setSecrets(prev => ({ ...prev, [gemini ? 'gemini' : 'dashscope']: e.target.value })),
+            }))),
         tab !== 'status' && controls,
         tab === 'voice' && h('small', null, t('privacy')),
         tab === 'voice' && h('div', { className: 'row large' }, button(t('start'), start, 'primary', dirty || !['error', 'idle'].includes(state)), button(t('stop'), () => stop()), emergency),
