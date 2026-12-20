@@ -2,7 +2,7 @@
   "name": "dsh-skywing",
   "version": "0.1.0",
   "private": true,
-  "description": "Trinity decoupled fast desktop-control plugin for DeepSeek Harness (DSH): DSH Planner + Grounded Sub-Brain (GPT-6.1-Terra / GUI-Plus + Windows UIA SoM) + DeskDive Actuator + Realtime Voice slot.",
+  "description": "Trinity decoupled fast desktop-control plugin for DeepSeek Harness (DSH): DSH Planner + Grounded Sub-Brain (GPT-6.1-Terra / GUI-Plus + Windows UIA SoM) + DeskDive Actuator + DashScope / Gemini Live voice control.",
   "type": "module",
   "main": "./lib/index.js",
   "license": "MIT",
@@ -10,11 +10,13 @@
     ".": {
       "default": "./lib/index.js"
     },
+    "./client": "./client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/*.js",
+    "client.js",
     "cordis.patch.yml",
     "config.example.json",
     "README.md",
@@ -22,6 +24,7 @@
     "NOTICE"
   ],
   "dsh": {
+    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-locale"] },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
@@ -40,8 +43,8 @@
     "@deepseek-ai/dsh-llm": { "optional": true }
   },
   "scripts": {
-    "check": "node --check lib/index.js lib/config.js lib/contracts.js lib/mutex.js lib/safety.js lib/uia-windows.js lib/actuator-deskdive.js lib/subbrain-dsh.js lib/orchestrator.js lib/tools.js lib/voice-stub.js",
-    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs",
+    "check": "node --input-type=module -e \"import {readdirSync} from 'node:fs'; import {execFileSync} from 'node:child_process'; for(const file of ['client.js', ...['lib','test'].flatMap(d=>readdirSync(d).filter(f=>/\\.m?js$/.test(f)).map(f=>d+'/'+f))]) execFileSync(process.execPath,['--check',file],{stdio:'inherit'})\"",
+    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs test/voice-and-web-api.test.mjs",
     "test:live": "node --test test/uia-and-deskdive.live.test.mjs"
   }
 }

@@ -30,6 +30,9 @@
     "kind": "dashscope-qwen-omni-realtime",
     "model": "qwen3.8-omni-flash-realtime",
     "region": "beijing",
+    "workspaceId": "",
+    "proxyUrl": "",
+    "voice": "Cherry",
     "audioOnly": true
   }
 }
