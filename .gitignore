@@ -1,5 +1,6 @@
-﻿node_modules/
+node_modules/
 *.log
 .env
 config.local.json
-
+# Temp homes created by the tests; removed on success.
+skywing-fixture-*/

@@ -16,9 +16,13 @@
   },
   "files": [
     "lib/*.js",
+    "lib/*.cs",
+    "scripts/benchmark-actuators.mjs",
     "client.js",
     "cordis.patch.yml",
     "config.example.json",
+    "docs/*.md",
+    "docs/assets/*",
     "README.md",
     "LICENSE",
     "NOTICE"
@@ -47,8 +51,9 @@
     "@deepseek-ai/dsh-llm": { "optional": true }
   },
   "scripts": {
-    "check": "node --input-type=module -e \"import {readdirSync} from 'node:fs'; import {execFileSync} from 'node:child_process'; for(const file of ['client.js', ...['lib','test'].flatMap(d=>readdirSync(d).filter(f=>/\\.m?js$/.test(f)).map(f=>d+'/'+f))]) execFileSync(process.execPath,['--check',file],{stdio:'inherit'})\"",
-    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs test/voice-and-web-api.test.mjs test/session-lock-and-mimo.test.mjs",
+    "check": "node --input-type=module -e \"import {readdirSync} from 'node:fs'; import {execFileSync} from 'node:child_process'; for(const file of ['client.js', ...['lib','test','scripts'].flatMap(d=>readdirSync(d).filter(f=>/\\.m?js$/.test(f)).map(f=>d+'/'+f))]) execFileSync(process.execPath,['--check',file],{stdio:'inherit'})\"",
+    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs test/voice-and-web-api.test.mjs test/session-lock-and-mimo.test.mjs test/dual-monitor.test.mjs test/dual-monitor-native.test.mjs",
+    "bench": "node scripts/benchmark-actuators.mjs",
     "test:live": "node --test test/uia-and-deskdive.live.test.mjs"
   }
 }

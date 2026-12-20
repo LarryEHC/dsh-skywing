@@ -252,3 +252,38 @@ test('dashscopeApiKey and geminiApiKey coexist independently and credentialStatu
   assert.equal(both.gemini.configured, true);
   assert.equal(both.gemini.source, 'secrets');
 });
+
+// ---- Full-repo audit regressions --------------------------------------------------------
+
+test('qwen3.8 workspace discovery: DESKDIVE_CONFIG, beside the configured DeskDive, then ~/.config/deskdive', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'skywing-workspace-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const profile = (dir, id) => { mkdirSync(dir, { recursive: true }); const path = join(dir, 'qwen38-realtime.toml'); writeFileSync(path, `workspace_id = "${id}"\n`); return path; };
+  const urls = [];
+  const make = (env, actuator, voice = {}) => new DashScopeRealtimeVoice({ dshHome: home, home, env: { DASHSCOPE_API_KEY: 'k', ...env },
+    config: () => ({ voice: { model: 'qwen3.8-omni-flash-realtime', ...voice }, actuator }),
+    connect: async url => { urls.push(new URL(url).hostname); return { close() {}, send() {} }; } });
+  const host = async voice => { await voice.testConnection(); return urls.at(-1); };
+
+  // Nothing to find: the public endpoint, and no personal default path is consulted.
+  assert.equal(make({}).credentialStatus().workspaceIdConfigured, false);
+  assert.equal(await host(make({})), 'dashscope.aliyuncs.com');
+
+  profile(join(home, '.config', 'deskdive'), 'ws-home');
+  assert.equal(await host(make({})), 'ws-home.cn-beijing.maas.aliyuncs.com');
+
+  const tools = join(home, 'tools', 'deskdive');
+  profile(tools, 'ws-beside');
+  const actuator = { binaryPath: join(tools, 'deskdive.exe') };
+  assert.equal(await host(make({}, actuator)), 'ws-beside.cn-beijing.maas.aliyuncs.com');
+  assert.equal(make({}, actuator).credentialStatuses().dashscope.workspaceIdConfigured, true);
+  // A relative executable name has no folder worth trusting.
+  assert.equal(await host(make({}, { binaryPath: 'deskdive.exe' })), 'ws-home.cn-beijing.maas.aliyuncs.com');
+
+  const explicit = profile(join(home, 'elsewhere'), 'ws-env');
+  assert.equal(await host(make({ DESKDIVE_CONFIG: explicit }, actuator)), 'ws-env.cn-beijing.maas.aliyuncs.com');
+  // An unreadable candidate (here: a directory) is skipped, never fatal.
+  assert.equal(await host(make({ DESKDIVE_CONFIG: home }, actuator)), 'ws-beside.cn-beijing.maas.aliyuncs.com');
+  // The saved setting always wins over discovery.
+  assert.equal(await host(make({ DESKDIVE_CONFIG: explicit }, actuator, { workspaceId: 'ws-saved' })), 'ws-saved.cn-beijing.maas.aliyuncs.com');
+});

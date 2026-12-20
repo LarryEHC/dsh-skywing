@@ -6,6 +6,8 @@ import { apply, DesktopTaskOrchestrator, DshLlmSubBrain, DeskDiveActuator } from
 import { resolveRealUserHome } from '../lib/config.js';
 import { parseDecision, sanitizeActions } from '../lib/subbrain-dsh.js';
 import { createWindowsUiaProvider } from '../lib/uia-windows.js';
+import { DualMonitorActuator } from '../lib/actuator-dual-monitor.js';
+import { createDesktopTools } from '../lib/tools.js';
 
 test('MCP transport sanitizes env, correlates replies, restarts without replay and times out', async () => {
   const processes = [], methods = [];
@@ -351,4 +353,109 @@ test('volatile rowConfig hot-switches subBrain provider/model/effort and per-cal
   assert.equal(requests[2].model, 'gui-plus');
   assert.equal(requests[2].reasoningEffort, 'medium');
   await api.dispose();
+});
+
+// ---- Full-repo audit regressions --------------------------------------------------------
+
+function fakeProcess() {
+  const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), killed: 0 });
+  proc.kill = () => { proc.killed++; };
+  return proc;
+}
+
+test('an empty optional reason is dropped instead of voiding the whole decision', () => {
+  const decision = parseDecision(JSON.stringify({ status: 'continue', thought: '', actions: [
+    { type: 'click', som_id: 2, reason: '' }, { type: 'key', chord: ['Enter'], reason: 'confirm' }] }));
+  assert.deepEqual(decision.actions, [{ type: 'click', som_id: 2, button: 'left', count: 1 }, { type: 'key', chord: ['Enter'], reason: 'confirm' }]);
+  // Required text stays required, and a non-string reason is still rejected.
+  assert.throws(() => sanitizeActions([{ type: 'text', text: '' }]));
+  assert.throws(() => sanitizeActions([{ type: 'wait', ms: 1, reason: 7 }]));
+});
+
+test('UIA worker pipe errors reset the worker instead of crashing the host', async () => {
+  const workers = [];
+  const uia = createWindowsUiaProvider({ timeoutMs: 2000, spawn(command, args) {
+    assert.equal(command, 'powershell.exe');
+    assert.ok(args.includes('-EncodedCommand'));
+    const proc = fakeProcess();
+    workers.push(proc);
+    proc.stdin.on('data', () => {
+      // readline re-emits its input's 'error'. With no listener there, this would be an
+      // uncaught exception in the DSH host process rather than an empty observation.
+      // Asynchronous, as a real pipe failure is: nothing upstream can catch it.
+      if (workers.length === 1) setImmediate(() => proc.stdout.emit('error', new Error('EPIPE')));
+      else proc.stdout.write(JSON.stringify([{ somId: 1, controlType: 'Button', name: 'OK', automationId: '', bounds: { x: 10, y: 10, width: 20, height: 20 }, centerPx: { x: 20, y: 20 } }]) + '\n');
+    });
+    return proc;
+  } });
+  const bounds = { x: 0, y: 0, width: 100, height: 100 };
+  assert.deepEqual(await uia.observe(bounds), []);
+  assert.equal(workers[0].killed, 1);
+  assert.equal(uia.running, false);
+  // The next observation starts a fresh worker and works.
+  const controls = await uia.observe(bounds);
+  assert.equal(workers.length, 2);
+  assert.deepEqual(controls.map(c => [c.name, c.normalizedPoint]), [['OK', { x: 0.2, y: 0.2 }]]);
+  uia.dispose();
+});
+
+test('a missing DeskDive executable is reported as such, other spawn failures stay generic', async () => {
+  const fail = code => new DeskDiveActuator({ timeoutMs: 500, spawn() {
+    const proc = fakeProcess();
+    queueMicrotask(() => proc.emit('error', Object.assign(new Error('spawn failed'), { code })));
+    return proc;
+  } });
+  await assert.rejects(fail('ENOENT').status(), /DeskDive executable not found: set its path in Skywing settings or DESKDIVE_BINARY/);
+  await assert.rejects(fail('EACCES').status(), /DeskDive unavailable or disconnected/);
+});
+
+// The DSH tool runtime validates every result against output.schema and supports only
+// type / oneOf / properties / required / additionalProperties / items / enum / const.
+function violations(schema, value, path = 'value') {
+  const keys = Object.keys(schema).filter(key => !['type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'const', 'description'].includes(key));
+  if (keys.length) return [`${path}: unsupported keyword ${keys}`];
+  if (schema.oneOf) return schema.oneOf.filter(option => !violations(option, value, path).length).length === 1 ? [] : [`${path}: oneOf`];
+  if (typeof schema.type !== 'string') return [`${path}: type must be a single string`];
+  const kind = Array.isArray(value) ? 'array' : value === null ? 'null' : Number.isInteger(value) ? 'integer' : typeof value;
+  if (kind !== schema.type && !(schema.type === 'number' && kind === 'integer')) return [`${path}: expected ${schema.type}, got ${kind}`];
+  if (schema.enum && !schema.enum.includes(value)) return [`${path}: enum`];
+  if (kind === 'array') return value.flatMap((item, i) => violations(schema.items, item, `${path}[${i}]`));
+  if (kind !== 'object') return [];
+  return [...(schema.required ?? []).filter(key => !(key in value)).map(key => `${path}.${key}: required`),
+    ...Object.entries(value).flatMap(([key, item]) => schema.properties?.[key] ? violations(schema.properties[key], item, `${path}.${key}`)
+      : schema.additionalProperties === false ? [`${path}.${key}: unexpected`] : [])];
+}
+
+test('dual-monitor results (UUID observation IDs) satisfy every tool output schema', async t => {
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+  child.kill = () => child.emit('exit');
+  const monitor = (id, x, primary) => ({ id, primary, bounds: { x, y: 0, width: 1920, height: 1080 } });
+  child.stdin.on('data', data => {
+    const req = JSON.parse(data);
+    const result = { snapshot: { monitors: [monitor('main', 0, true), monitor('side', 1920, false)], cursor: { x: 5, y: 5 } }, hide: true,
+      observe: { width: 1280, height: 720, base64: '/9j/2Q==', active_window: { app: 'notepad', title: 'Notes', hwnd: 42, className: 'Notepad' } },
+      act: { ok: true, status: 'ok', delivery: 'uia' } }[req.method];
+    queueMicrotask(() => child.stdout.write(JSON.stringify({ id: req.id, result }) + '\n'));
+  });
+  const actuator = new DualMonitorActuator({ spawn: () => child });
+  const control = { somId: 1, controlType: 'Button', name: 'Save', automationId: 'save', bounds: { x: 1930, y: 10, width: 80, height: 30 },
+    centerPx: { x: 1970, y: 25 }, normalizedPoint: { x: 0.02604, y: 0.02315 } };
+  const loop = new DesktopTaskOrchestrator({ actuator, uiaProvider: { observe: async () => [control], dispose() {} },
+    subBrain: { decide: async () => ({ status: 'done', thought: 'Visible', summary: 'Complete', actions: [] }) } });
+  t.after(() => loop.dispose());
+  const tools = Object.fromEntries(createDesktopTools(loop, {}).map(tool => [tool.name, tool]));
+  const results = {
+    desktop_observe: await tools.desktop_observe.execute({}),
+    desktop_task: await tools.desktop_task.execute({ goal: 'Save the note' }),
+    desktop_act: await tools.desktop_act.execute({ actions: [{ type: 'click', som_id: 1 }] }),
+  };
+  assert.match(results.desktop_observe.observationId, /^[0-9a-f-]{36}$/);
+  assert.equal(results.desktop_act.status, 'done');
+  for (const [name, value] of Object.entries(results)) {
+    assert.deepEqual(violations(tools[name].output.schema, JSON.parse(JSON.stringify(value))), [], name);
+    assert.deepEqual(violations(tools[name].parameters, {}).filter(v => !/required/.test(v)), [], `${name} parameters`);
+  }
+  // DeskDive's numeric observation IDs remain valid.
+  assert.deepEqual(violations(tools.desktop_observe.output.schema, { ...results.desktop_observe, observationId: 7 }), []);
+  assert.notDeepEqual(violations(tools.desktop_observe.output.schema, { ...results.desktop_observe, observationId: null }), []);
 });

@@ -1013,3 +1013,171 @@ test('DashScope: recoverable call_id error keeps live voice session open; fatal 
   assert.equal(voice.status().state, 'error', 'fatal error still terminates the session');
   assert.ok(voice.status().events.some(e => e.type === 'action' && /语音服务错误：Voice 'Cherry'/.test(e.text)));
 });
+
+// ---- Standalone sidebar page, mark and localized chrome ----------------------------------
+
+// A host with scoped service injection (DSH 0.3.0+). Views render through the same vnode shim,
+// with hook state supplied by index so a view can be rendered as a pure function.
+function loadHost({ lang = 'zh', activePanelId = 'dsh-skywing', inject = true } = {}) {
+  const slots = [], disposed = [], selected = [];
+  let plugin, dict, index = 0, state = [];
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState(initial) { const i = index++; return [state[i] ?? (typeof initial === 'function' ? initial() : initial), () => {}]; },
+    useEffect() {}, useRef: () => ({}),
+  };
+  const window = { crypto: { randomUUID: () => owner.tabId }, addEventListener() {}, __ModuleLoader__: { load({ factory }) { plugin = factory(() => react); } } };
+  runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), { window, setTimeout, clearTimeout, AbortController,
+    fetch: async () => Response.json({ ok: true }) });
+  const layout = { panelInfo: { getSnapshot: () => ({ activePanelId }) }, selectPanel: id => selected.push(id) };
+  const cleanups = [];
+  plugin.apply({ effect: fn => fn(), ...(inject && { inject: (names, fn) => { assert.equal(String(names), 'layout'); fn({ layout }); } }),
+    locale: { register: (_, d) => { dict = d; }, bind: () => key => dict[lang][key] },
+    slots: { inject: (name, fn) => { const off = fn(); if (typeof off === 'function') cleanups.push([name, off]); },
+      register(props, render) { slots.push({ ...props, render }); return () => disposed.push(props.name); } } });
+  const slot = name => slots.find(s => s.name === name);
+  // Expand function components so assertions see the final element tree.
+  const expand = node => Array.isArray(node) ? node.map(expand) : !node || typeof node !== 'object' ? node
+    : typeof node.type === 'function' ? expand(node.type(node.props)) : { ...node, children: expand(node.children) };
+  const render = (name, props, hooks = []) => { index = 0; state = hooks; return expand(slot(name).render(props)); };
+  const text = node => Array.isArray(node) ? node.map(text).join('') : !node || node === true ? '' : typeof node === 'object' ? text(node.children) : String(node);
+  const find = (node, test, out = []) => {
+    if (Array.isArray(node)) node.forEach(n => find(n, test, out));
+    else if (node && typeof node === 'object') { if (test(node)) out.push(node); find(node.children, test, out); }
+    return out;
+  };
+  return { slots, slot, render, text, find, dict, disposed, selected, cleanups };
+}
+const pageData = {
+  config: { subBrain: { provider: 'chatgpt', model: 'gpt-6.1-terra', reasoningEffort: 'none', maxBatchActions: 5, defaultMaxSteps: 15 }, safety: { mode: 'tiered' }, uia: { enabled: true },
+    actuator: { kind: 'deskdive', binaryPath: 'C:\\Tools\\deskdive.exe', defaultMonitorId: null, fallbackMode: 'flash-borrow', virtualCursor: true, pauseOnCursorEnter: true },
+    voice: { kind: 'dashscope-qwen-omni-realtime', model: 'qwen3.8-omni-flash-realtime', region: 'beijing', voice: 'Tina', audioOnly: true, routeMode: 'realtime_butler',
+      speechOutputMode: 'realtime', inputMode: 'toggle', bargeInMode: 'auto', silenceMs: 1500, autoSend: true, proxyUrl: '', mimoVoice: '', mimoBaseUrl: '', mimoModel: '' } },
+  providers: [{ id: 'chatgpt', name: 'ChatGPT' }], models: { chatgpt: [{ id: 'gpt-6.1-terra' }] }, monitors: [],
+  voiceCredentials: { dashscope: { configured: true, source: 'secrets' }, gemini: { configured: false } }, mimoCredential: { configured: true, source: 'voice-mode' },
+};
+const liveLock = { ...clientLock, paused: false, sessionTitle: 'Quarterly report', routeMode: 'realtime_butler', speechOutputMode: 'realtime', inputMode: 'toggle', bargeInMode: 'auto', silenceMs: 1500 };
+// Panel hook order: tab, data, patch, secrets, notice, status, runtime snapshot, utterance.
+const panelState = (tab, runtime) => [tab, pageData, {}, undefined, '', { actuator: { kind: 'deskdive', running: true }, uia: { supported: true, enabled: true } }, runtime];
+
+test('client: sidebar「更多」page, its panel and the settings mark register after the four original slots', () => {
+  const c = loadHost();
+  assert.deepEqual(c.slots.map(s => s.name), ['plugins.bundle.config', 'settings.section', 'conversation.input.right', 'conversation.input.dock',
+    'settings.section.icon', 'main', 'sidebar.panellist']);
+  const { render: _page, ...page } = c.slot('main'), { render: _row, label, ...row } = c.slot('sidebar.panellist'), { render: _icon, ...icon } = c.slot('settings.section.icon');
+  assert.deepEqual({ ...page, inject: page.inject().t('nav') }, { name: 'main', key: 'dsh-skywing', locale: 'dsh-skywing', inject: 'Skywing 控屏与语音' });
+  assert.deepEqual(row, { name: 'sidebar.panellist', id: 'dsh-skywing', order: 55, locale: 'dsh-skywing' });
+  assert.equal(label(), 'Skywing 控屏与语音');
+  assert.deepEqual(icon, { name: 'settings.section.icon', id: 'skywing', locale: 'dsh-skywing' });
+  // The mark is one currentColor SVG that follows the size the host asks for.
+  for (const name of ['sidebar.panellist', 'settings.section.icon']) {
+    const svg = c.render(name, { size: 20 });
+    assert.deepEqual([svg.type, svg.props.viewBox, svg.props.width, svg.props.height], ['svg', '0 0 16 16', 20, 20]);
+    assert.equal(c.render(name).props.width, 16);
+    const paints = c.find(svg, n => n.props.fill || n.props.stroke).flatMap(n => [n.props.fill, n.props.stroke]).filter(v => v && v !== 'none');
+    assert.ok(paints.length >= 3 && paints.every(v => v === 'currentColor'));
+  }
+});
+
+test('client: hosts without scoped injection keep exactly the four original slots', () => {
+  const c = loadHost({ inject: false });
+  assert.deepEqual(c.slots.map(s => s.name), ['plugins.bundle.config', 'settings.section', 'conversation.input.right', 'conversation.input.dock']);
+});
+
+test('client: removing the sidebar entry leaves the page only when it is the active panel', () => {
+  for (const [activePanelId, expected] of [['dsh-skywing', [null]], ['plugins', []]]) {
+    const c = loadHost({ activePanelId });
+    const [, off] = c.cleanups.find(([name]) => name === 'sidebar.panellist');
+    off();
+    assert.deepEqual(c.selected, expected, activePanelId);
+    assert.deepEqual(c.disposed.sort(), ['main', 'sidebar.panellist']);
+  }
+});
+
+test('client: the standalone page is a full workbench: hero, status pills, tabs, grouped cards, credentials, console', () => {
+  const c = loadHost();
+  const idle = { lock: { locked: false }, state: 'idle', entries: [], main: 'idle' };
+  const page = c.render('main', {}, panelState('desktop', idle));
+  assert.equal(page.props.className, 'sky-standalone-page');
+  const [root] = page.children;
+  assert.equal(root.props.className, 'sky standalone');
+  assert.equal(c.render('settings.section', {}, panelState('desktop', idle)).props.className, 'sky', 'the settings section stays compact');
+  const hero = root.children.find(n => n?.props?.className === 'hero');
+  assert.equal(c.find(hero, n => n.type === 'svg').length, 1);
+  assert.equal(c.text(c.find(hero, n => n.type === 'h2')), 'Skywing 控屏与语音');
+  assert.deepEqual(c.find(hero, n => n.props.className === 'badge').map(n => [c.text(n), n.props['data-tone']]), [['空闲', undefined], ['未锁定', undefined]]);
+  assert.deepEqual(c.find(hero, n => n.type === 'button').map(n => [c.text(n), n.props.className]), [['新建控屏对话', 'primary'], ['停止并释放', 'danger']]);
+  const tabs = root.children.find(n => n?.props?.role === 'tablist');
+  assert.deepEqual(tabs.children.map(n => [c.text(n), n.props['aria-selected']]), [['桌面与双屏', true], ['实时语音', false], ['状态与诊断', false]]);
+  assert.deepEqual(c.find(root, n => n.type === 'h3').map(c.text), ['视觉小脑', '执行器与屏幕']);
+  // A listed ID needs no second input; an unlisted one gets its own.
+  const provider = c.find(root, n => n.type === 'label' && n.children[0] === '小脑渠道')[0];
+  assert.equal(c.find(provider, n => n.type === 'input').length, 0);
+  const custom = structuredClone(pageData); custom.config.subBrain.provider = 'my-proxy';
+  const odd = c.render('main', {}, ['desktop', custom, {}, undefined, '', {}, idle]);
+  assert.equal(c.find(c.find(odd, n => n.type === 'label' && n.children[0] === '小脑渠道')[0], n => n.type === 'input')[0].props.value, 'my-proxy');
+
+  const entries = [{ role: 'user', text: '打开表格', final: true }, { role: 'assistant', text: '好的' }, { type: 'action', text: 'run_desktop_task: done' }];
+  const live = { lock: liveLock, state: 'listening', entries, main: 'idle' };
+  const voice = c.render('main', {}, panelState('voice', live)).children[0];
+  assert.deepEqual(c.find(voice, n => n.props.className === 'cred').map(n => [c.text(n.children[0]), n.props['data-on'], c.text(n.children[1])]),
+    [['百炼 Key', 'true', '已配置 · secrets'], ['Gemini Key', 'false', '未配置'], ['小米 MiMo', 'true', '已复用 voice-mode']]);
+  const [state, binding] = c.find(voice.children.find(n => n?.props?.className === 'hero'), n => n.props.className === 'badge');
+  assert.deepEqual([c.text(state), state.props['data-tone']], ['聆听中', 'live'], 'animated dot while listening');
+  assert.deepEqual([c.text(binding), binding.props['data-tone']], ['已锁定 · Quarterly report', 'on']);
+  assert.ok(c.find(voice, n => n.type === 'button' && c.text(n) === '回到控屏对话').length, 'a locked page offers the way back instead of a second session');
+  const log = c.find(voice, n => n.props.role === 'log')[0];
+  assert.deepEqual([...log.children[0]].map(n => [n.props['data-role'], c.text(n.children[0]), n.children[1]]),
+    [['user', '你', '打开表格'], ['assistant', '管家', '好的'], ['action', '系统', 'run_desktop_task: done']]);
+  assert.match(c.text(c.find(c.render('main', {}, panelState('voice', idle)), n => n.props.role === 'log')), /暂无记录/);
+});
+
+test('client: every label on the page, dock and composer button is localized (no Chinese in the English UI)', () => {
+  const c = loadHost({ lang: 'en' });
+  const live = { lock: liveLock, state: 'listening', entries: [], main: 'idle', subtitle: '' };
+  const views = [
+    ...['desktop', 'voice', 'status'].map(tab => c.render('main', {}, panelState(tab, live))),
+    c.render('main', {}, ['desktop', undefined, {}, undefined, '', {}, live]),
+    c.render('conversation.input.dock', { sessionId: 'B' }, [live]),
+    c.render('conversation.input.dock', { sessionId: 'A' }, [{ ...live, lock: { ...liveLock, paused: true, inputMode: 'hold' } }]),
+    c.render('conversation.input.dock', { sessionId: 'A' }, [{ ...live, lock: { ...liveLock, inputMode: 'hold' } }]),
+    ...[live, { ...live, lock: { ...liveLock, paused: true } }, { ...live, lock: { ...liveLock, ownerTabId: 'other' } }, { ...live, lock: { locked: false } }]
+      .map(rt => c.render('conversation.input.right', { sessionId: 'A' }, [rt])),
+  ];
+  const attrs = node => Array.isArray(node) ? node.flatMap(attrs) : !node || typeof node !== 'object' ? []
+    : [node.props.title, node.props['aria-label'], node.props.placeholder, ...attrs(node.children)].filter(v => typeof v === 'string');
+  // Visible text only: the stylesheet is not copy.
+  const visible = node => Array.isArray(node) ? node.map(visible) : node && typeof node === 'object' ? (node.type === 'style' ? null : { ...node, children: visible(node.children) }) : node;
+  for (const view of views) {
+    const copy = c.text(visible(view));
+    assert.ok(copy.trim(), 'the view rendered');
+    assert.doesNotMatch(copy, /[\u4e00-\u9fff]/);
+    assert.doesNotMatch(attrs(view).join('\n'), /[\u4e00-\u9fff]/);
+  }
+  assert.match(c.text(visible(views[1])), /Voice session[\s\S]*Xiaomi MiMo speech output[\s\S]*Voice console/);
+  assert.deepEqual(Object.keys(c.dict.zh).sort(), Object.keys(c.dict.en).sort());
+  assert.ok(Object.values(c.dict.en).every(v => typeof v === 'string' && v.trim() && !/[\u4e00-\u9fff]/.test(v)));
+});
+
+test('client: composer button is a single control with the mark, lit only while it controls; dock dot follows state', () => {
+  const c = loadHost();
+  const button = rt => c.render('conversation.input.right', { sessionId: 'A' }, [rt]).children[0];
+  const base = { state: 'listening', entries: [], main: 'idle' };
+  const lit = button({ ...base, lock: liveLock }), paused = button({ ...base, lock: { ...liveLock, paused: true } });
+  const other = button({ ...base, lock: { ...liveLock, ownerTabId: 'other' } }), off = button({ ...base, lock: { locked: false } });
+  for (const b of [lit, paused, other, off]) {
+    assert.equal(typeof b.children[0], 'string', 'label first');
+    assert.equal(b.children[1].type, 'svg');
+    assert.equal(b.children.length, 2, 'no extra + control');
+  }
+  assert.match(lit.props.style.boxShadow, /rgba\(20,184,166/);
+  assert.equal(lit.props.style.background, '#0d9488');
+  for (const quiet of [paused, other, off]) { assert.equal(quiet.props.style.boxShadow, undefined); assert.equal(quiet.props.style.background, 'transparent'); }
+  assert.equal(other.props.style.opacity, .4); assert.equal(other.props.disabled, true);
+  const tone = rt => c.render('conversation.input.dock', { sessionId: 'A' }, [rt]).children[1].children[0].props['data-tone'];
+  assert.equal(tone({ ...base, lock: liveLock }), 'live');
+  assert.equal(tone({ ...base, lock: liveLock, state: 'executing' }), 'live');
+  assert.equal(tone({ ...base, lock: { ...liveLock, paused: true } }), 'warn');
+  assert.equal(tone({ ...base, lock: liveLock, state: 'error' }), 'bad');
+  assert.equal(tone({ ...base, lock: liveLock, state: 'idle' }), undefined);
+});
