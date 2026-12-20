@@ -283,3 +283,32 @@ test('orchestrator re-observes on async scene_revision change and recovers from 
   assert.equal(seenFrames[1][0].executed[0].skipped, 'scene_changed_before_act');
   assert.match(seenFrames[2][0].executed[0].rejected, /stale scene_revision/);
 });
+
+test('chained non-spatial action (click -> text) clears stale observation_id to match DeskDive post-act state', async () => {
+  const f = fixture([
+    batch(click, { type: 'text', text: 'Hello Skywing' }),
+    { status: 'done', summary: 'Typed Hello Skywing', actions: [] },
+  ]);
+  const origObserve = f.actuator.observe;
+  f.actuator.observe = async () => {
+    const obs = await origObserve();
+    obs.envelope.observation_id = obs.observation_id;
+    return obs;
+  };
+  let statusIdx = 0;
+  f.actuator.status = async () => {
+    statusIdx++;
+    // Before action[0] (click): observation_id=1, scene_revision=0
+    if (statusIdx === 1) return { session_id: 'test', generation_id: 1, state: 'ready', next_seq: 1, scene_revision: 0, observation_id: 1 };
+    // After action[0] (click): DeskDive increments scene_revision=1 and clears observation_id=null
+    return { session_id: 'test', generation_id: 1, state: 'ready', next_seq: 2, scene_revision: 1, observation_id: null };
+  };
+  const res = await f.loop.runTask({ goal: 'Click and type', maxSteps: 3 });
+  assert.equal(res.status, 'done');
+  assert.equal(res.actionsExecuted, 2);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[0][1].observation_id, 1);
+  assert.equal(f.calls[1][1].observation_id, null);
+  assert.equal(f.calls[1][1].scene_revision, 1);
+  assert.equal(f.calls[1][1].seq, 2);
+});
