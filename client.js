@@ -244,12 +244,14 @@ window.__ModuleLoader__.load({
           return;
         }
         // 1. The session binding works whichever conversation is visible and never touches the composer draft.
-        let session;
-        try { session = service('sessions')?.binding?.(sessionId)?.session; } catch { session = undefined; }
-        if (typeof session?.prompt === 'function') {
-          await session.prompt([{ type: 'text', text }], view?.running || session.running ? 'steer' : undefined);
-          return;
-        }
+        // DSH 0.1.7+ requires an explicit mode ("steer" or "queue"); undefined fails Typert wire validation.
+        try {
+          const session = service('sessions')?.binding?.(sessionId)?.session;
+          if (typeof session?.prompt === 'function') {
+            const res = await session.prompt([{ type: 'text', text }], view?.running || session.running ? 'steer' : 'queue');
+            if (!(res && res.ok === false)) return;
+          }
+        } catch { /* Fall through to composer submit or host sessionController.prompt. */ }
         // 2. The visible composer, only when it holds no manual draft. Let React commit before submitting.
         if (actions?.setDraft && actions.submit && !view.running && !view.draft) {
           actions.setDraft(text);
@@ -281,6 +283,7 @@ window.__ModuleLoader__.load({
           mic?.play(e.data, true); update({ subtitle: e.caption });
         }
         if (e.text) {
+          if (e.role === 'assistant' && snapshot.lock.routeMode === 'conversation' && snapshot.lock.speechOutputMode !== 'realtime') return;
           const entries = snapshot.entries.slice(-29), last = entries.at(-1);
           if (last?.role === 'assistant' && e.role === 'assistant') entries[entries.length - 1] = { ...e, text: (last.text + e.text).slice(-2000) };
           else if (last?.role === 'user' && last.final === false && e.role === 'user') entries[entries.length - 1] = e;
