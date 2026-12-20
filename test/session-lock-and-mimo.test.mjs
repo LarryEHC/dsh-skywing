@@ -390,6 +390,26 @@ test('aborted main turn stops MiMo narration and returns the dock to idle', { ti
   await reader.cancel();
 });
 
+test('qwen3.8 omits voice in muted-ear mode and maps legacy Cherry to Tina in realtime mode', async t => {
+  const sent = [];
+  const connect = async () => ({ send: p => sent.push(p), close() {} });
+  const base = fixture(t);
+  const make = (speechOutputMode) => new DashScopeRealtimeVoice({
+    ...base,
+    connect,
+    config: { voice: { kind: 'dashscope-qwen-omni-realtime', model: 'qwen3.8-omni-flash-realtime', voice: 'Cherry', routeMode: 'conversation', speechOutputMode } },
+  });
+  const muted = make('mimo');
+  await muted.start({ sessionId: 's1' });
+  assert.equal('voice' in sent[0].session, false, 'muted-ear omits voice field');
+  await muted.stop();
+  sent.length = 0;
+  const rt = make('realtime');
+  await rt.start({ sessionId: 's1' });
+  assert.equal(sent[0].session.voice, 'Tina', 'qwen3.8 maps unsupported Cherry to Tina');
+  await rt.stop();
+});
+
 function loadClient({ AudioContext, fetch: fetchImpl, sessions } = {}) {
   const slots = [], streams = [], effects = [], posts = [], media = { opened: 0 };
   let plugin, latest;
