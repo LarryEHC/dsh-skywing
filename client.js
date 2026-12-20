@@ -53,7 +53,7 @@ window.__ModuleLoader__.load({
       holdHint: '松手发送，Esc 取消', holdActive: '松手发送 · Esc 取消', holdIdle: '按住说话 (或长按 Ctrl)', pauseShort: '停顿',
       btnOther: 'Skywing 正在另一对话运行中，请先停止后再切换', btnPaused: '已暂停 · 点恢复', btnActive: '控屏中 · 点暂停', btnStart: '开启 Skywing 控屏',
       errLocked: 'Skywing 正在另一对话或标签页运行中。', errNoSession: '当前界面尚未建立对话，请先点进一个对话后再开启 Skywing。',
-      errOpen: '请从会话列表打开控屏对话', errOp: 'Skywing 操作失败，请检查连接和配置。', errMic: '麦克风或实时连接失败，请检查权限与凭据后重试。',
+      errOpen: '请从会话列表打开控屏对话', errOp: 'Skywing 操作失败，请检查连接和配置。', errMic: '麦克风或实时连接失败，请检查权限与凭据后重试。', errMicEnded: '麦克风输入流中断',
       errDispatch: '未能发送到控屏对话', errDispatchSession: '未能发送到控屏对话，请检查会话。', errVoice: '语音服务连接异常，请检查网络、代理或凭据。', reconnecting: '正在重连 Skywing…',
     };
     const en = {
@@ -106,7 +106,7 @@ window.__ModuleLoader__.load({
       holdHint: 'Release to send, Esc to cancel', holdActive: 'Release to send · Esc cancels', holdIdle: 'Hold to talk (or hold Ctrl)', pauseShort: 'Pause',
       btnOther: 'Skywing is running in another conversation. Stop it there before switching.', btnPaused: 'Paused · click to resume', btnActive: 'Controlling · click to pause', btnStart: 'Start Skywing control',
       errLocked: 'Skywing is running in another conversation or tab.', errNoSession: 'No conversation is open yet. Open one, then start Skywing.',
-      errOpen: 'Open the control session from the session list', errOp: 'Skywing request failed. Check the connection and settings.', errMic: 'Microphone or realtime connection failed. Check permissions and credentials, then retry.',
+      errOpen: 'Open the control session from the session list', errOp: 'Skywing request failed. Check the connection and settings.', errMic: 'Microphone or realtime connection failed. Check permissions and credentials, then retry.', errMicEnded: 'Microphone stream ended',
       errDispatch: 'Could not send to the control session', errDispatchSession: 'Could not send to the control session. Check the session.', errVoice: 'Voice service connection error. Check the network, proxy or credentials.', reconnecting: 'Reconnecting to Skywing…',
     };
     // Rebound to the host locale in apply(). Chinese is the fallback for any missing translation.
@@ -255,7 +255,7 @@ window.__ModuleLoader__.load({
             await api('voice/' + item.path + lease, item.body, controller.signal);
           }
         }
-        catch { if (!closed) onError(); } finally { uploading = false; }
+        catch (err) { if (!closed) onError(err); } finally { uploading = false; }
       }
       function flush() { epoch++; playback = Promise.resolve(); playing(false); for (const n of active) n.stop(); active.clear(); next = 0; }
       function stopTracks() { stream?.getTracks().forEach(track => track.stop()); }
@@ -270,7 +270,7 @@ window.__ModuleLoader__.load({
           await resume(ctx);
           stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
           if (closed) { stopTracks(); return; }
-          stream.getAudioTracks()[0].onended = onError;
+          stream.getAudioTracks()[0].onended = () => onError(new Error(t('errMicEnded')));
         },
         begin() {
           source = ctx.createMediaStreamSource(stream);
@@ -286,7 +286,11 @@ window.__ModuleLoader__.load({
               }
               if (phase < 16000) sum = count = 0;
             }
-            if (queue.length >= 12) return onError();
+            if (!out.length) return;
+            if (queue.length >= 24) {
+              const stale = queue.findIndex(item => item.path === 'audio');
+              if (stale >= 0) queue.splice(stale, 1);
+            }
             queue.push({ path: 'audio', body: new Int16Array(out).buffer }); void pump();
           };
           source.connect(node); node.connect(ctx.destination);
@@ -447,7 +451,10 @@ window.__ModuleLoader__.load({
         const fail = e => {
           if (mic !== m) return;
           closeMic();
-          update({ error: reason(e, t('errMic')) });
+          // Keep a specific upstream voice error already shown instead of clobbering it with a racing 400.
+          if (!(snapshot.state === 'error' && snapshot.error && e?.detail === 'Voice session not ready')) {
+            update({ error: reason(e, t('errMic')) });
+          }
           // Best-effort teardown: a 409 here must never replace the real failure shown above.
           void api('voice/stop' + lease(lock), {}).catch(() => {});
         };

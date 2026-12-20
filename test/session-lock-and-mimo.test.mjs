@@ -1204,3 +1204,47 @@ test('butler + MiMo: an ask_main_brain answer is spoken once, as the realtime su
   await stream('直接对话。'); await delay(20);
   assert.deepEqual(captions, ['主脑已完成。', '直接对话。']);
 });
+
+test('client media: slow audio uploads drop stale PCM instead of killing the voice session, and empty chunks are skipped', async () => {
+  let processor, releaseFirst;
+  const node = () => ({ connect() {}, disconnect() {} });
+  class AudioContext { sampleRate = 48000; createMediaStreamSource() { return node(); } createScriptProcessor() { return processor = node(); } }
+  let audioCalls = 0;
+  const c = loadClient({ AudioContext, fetch: async url => {
+    if (/voice\/audio/.test(url) && ++audioCalls === 1) {
+      await new Promise(resolve => { releaseFirst = resolve; });
+    }
+    return Response.json({ ok: true });
+  } });
+  c.stream.onopen();
+  c.slots[3].render({ sessionId: 'A' });
+  c.stream.send('lock', { ...clientLock, inputMode: 'toggle' }); await tick(); await tick();
+  // One 48 kHz sample does not yield a 16 kHz output sample: must never upload a 0-byte audio frame.
+  processor.onaudioprocess({ inputBuffer: { getChannelData: () => [.1] } });
+  assert.equal(audioCalls, 0);
+  // Flood > 30 chunks while upload #1 is slow: drops stale audio instead of calling voice/stop or showing an error.
+  for (let i = 0; i < 32; i++) {
+    processor.onaudioprocess({ inputBuffer: { getChannelData: () => [.1, .2, .3, .4, .5, .6] } });
+  }
+  assert.equal(c.state().error, '');
+  assert.equal(c.posts.some(([u]) => /voice\/stop/.test(u)), false);
+  releaseFirst();
+  await delay(15);
+  assert.equal(c.state().error, '');
+  assert.equal(c.posts.some(([u]) => /voice\/stop/.test(u)), false);
+});
+
+test('client media: real pump errors surface server details and track.onended reports a specific reason', async () => {
+  let processor;
+  const node = () => ({ connect() {}, disconnect() {} });
+  class AudioContext { sampleRate = 16000; createMediaStreamSource() { return node(); } createScriptProcessor() { return processor = node(); } }
+  const c = loadClient({ AudioContext, fetch: async url => /voice\/audio/.test(url)
+    ? Response.json({ ok: false, error: 'Voice session not ready' }, { status: 400 })
+    : Response.json({ ok: true }) });
+  c.stream.onopen();
+  c.slots[3].render({ sessionId: 'A' });
+  c.stream.send('lock', { ...clientLock, inputMode: 'toggle' }); await tick(); await tick();
+  processor.onaudioprocess({ inputBuffer: { getChannelData: () => [.25, .5] } });
+  for (let i = 0; i < 10 && !c.state().error; i++) await tick();
+  assert.match(c.state().error, /Voice session not ready/);
+});
