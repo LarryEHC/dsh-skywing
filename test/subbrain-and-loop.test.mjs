@@ -254,3 +254,32 @@ test('DshLlmSubBrain uses durable attachment refs via attachments.saveImage and 
   assert.equal(requests[1].sessionId, 'skywing-s1');
   assert.equal(requests[1].purpose, 'skywing-subbrain');
 });
+
+test('orchestrator re-observes on async scene_revision change and recovers from transient DeskDive rejection', async () => {
+  const f = fixture([batch(click), batch(wait), { status: 'done', summary: 'Typed after re-observe', actions: [] }]);
+  const seenFrames = [];
+  const origDecide = f.subBrain.decide;
+  f.subBrain.decide = async (input) => {
+    seenFrames.push(input.frames.map((fr) => ({ ...fr })));
+    return origDecide(input);
+  };
+  let statusCalls = 0;
+  f.actuator.status = async () => {
+    statusCalls++;
+    if (statusCalls === 1) return { session_id: 'test', generation_id: 1, state: 'ready', next_seq: 2, scene_revision: 99 };
+    return { session_id: 'test', generation_id: 1, state: 'ready', next_seq: 10 + statusCalls, scene_revision: 0 };
+  };
+  let actAttempts = 0;
+  const origAct = f.actuator.act;
+  f.actuator.act = async (...args) => {
+    actAttempts++;
+    if (actAttempts === 1) throw new Error('DeskDive rejected desktop_act: stale scene_revision');
+    return origAct(...args);
+  };
+  const res = await f.loop.runTask({ goal: 'Open and type', maxSteps: 5 });
+  assert.equal(res.status, 'done');
+  assert.equal(res.stepsExecuted, 3);
+  assert.equal(res.actionsExecuted, 0);
+  assert.equal(seenFrames[1][0].executed[0].skipped, 'scene_changed_before_act');
+  assert.match(seenFrames[2][0].executed[0].rejected, /stale scene_revision/);
+});
