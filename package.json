@@ -1,0 +1,47 @@
+{
+  "name": "dsh-skywing",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Trinity decoupled fast desktop-control plugin for DeepSeek Harness (DSH): DSH Planner + Grounded Sub-Brain (GPT-6.1-Terra / GUI-Plus + Windows UIA SoM) + DeskDive Actuator + Realtime Voice slot.",
+  "type": "module",
+  "main": "./lib/index.js",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/*.js",
+    "cordis.patch.yml",
+    "config.example.json",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-tools": "*",
+    "@deepseek-ai/dsh-llm": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/dsh-tools": { "optional": true },
+    "@deepseek-ai/dsh-llm": { "optional": true }
+  },
+  "scripts": {
+    "check": "node --check lib/index.js lib/config.js lib/contracts.js lib/mutex.js lib/safety.js lib/uia-windows.js lib/actuator-deskdive.js lib/subbrain-dsh.js lib/orchestrator.js lib/tools.js lib/voice-stub.js",
+    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs",
+    "test:live": "node --test test/uia-and-deskdive.live.test.mjs"
+  }
+}

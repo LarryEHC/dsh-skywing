@@ -1,0 +1,8 @@
+dsh-skywing
+Copyright (c) 2026 dsh-skywing contributors
+
+This project optionally integrates with and delegates low-level desktop
+observation and input execution to DeskDive (https://github.com/lymvista/DeskDive),
+dual-licensed under the MIT License or Apache License, Version 2.0.
+No DeskDive source code is vendored in this repository; users obtain or run
+the official DeskDive binary subject to its own MIT OR Apache-2.0 license.

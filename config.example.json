@@ -1,0 +1,35 @@
+{
+  "enabled": true,
+  "actuator": {
+    "kind": "deskdive",
+    "binaryPath": "D:\\DSHDownload\\Work\\tools\\deskdive\\deskdive.exe",
+    "defaultMonitorId": null,
+    "captureMaxSize": [1280, 720],
+    "enableHudOverlay": true
+  },
+  "uia": {
+    "enabled": true,
+    "maxControls": 80,
+    "timeoutMs": 1500
+  },
+  "subBrain": {
+    "provider": "chatgpt",
+    "model": "gpt-6.1-terra",
+    "reasoningEffort": "none",
+    "maxHistoryFrames": 2,
+    "maxBatchActions": 5,
+    "defaultMaxSteps": 15,
+    "defaultTimeoutSec": 120
+  },
+  "safety": {
+    "mode": "tiered",
+    "confirmHighRisk": true
+  },
+  "voice": {
+    "enabled": false,
+    "kind": "dashscope-qwen-omni-realtime",
+    "model": "qwen3.8-omni-flash-realtime",
+    "region": "beijing",
+    "audioOnly": true
+  }
+}
