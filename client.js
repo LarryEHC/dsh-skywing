@@ -263,11 +263,14 @@ window.__ModuleLoader__.load({
       }
       async function togglePause() {
         const { lock } = snapshot;
-        if (lock.paused) unlockAudio(); else closeMic();
+        if (lock.paused) { unlockAudio(); ensureStream(); } else closeMic();
         try {
           const result = await api((lock.paused ? 'lock/resume' : 'lock/pause') + lease(lock), {});
           if (snapshot.lock === lock && result.lock) bind(result.lock);
         } catch (e) {
+          if (lock.paused && e?.code === 'locked_by_other' && lock.sessionId) {
+            return start(lock.sessionId, lock.sessionTitle);
+          }
           failed(e);
           // A failed pause must not leave an active lease deaf: reopen the microphone we closed.
           const now = snapshot.lock;
