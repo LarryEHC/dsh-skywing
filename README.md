@@ -1,6 +1,6 @@
 # dsh-skywing · 天翼控屏与语音
 
-![dsh-skywing cover](./docs/assets/skywing-cover.jpg)
+![dsh-skywing cover](./docs/assets/skywing-cover.png)
 
 [English](#english) · [架构](./docs/ARCHITECTURE.md) · [安全模型](./docs/SECURITY.md) · [MIT](./LICENSE) · [第三方声明](./NOTICE)
 
