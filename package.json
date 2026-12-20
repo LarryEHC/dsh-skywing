@@ -24,7 +24,11 @@
     "NOTICE"
   ],
   "dsh": {
-    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-locale"] },
+    "client": { "platform": "web", "immediately": true, "inject": [
+      "@deepseek-ai/dsh-client-connection", "@deepseek-ai/dsh-cordis-client-runner", "@deepseek-ai/dsh-api-remotes",
+      "@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-renderer", "@deepseek-ai/dsh-client-ui-conversation",
+      "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-client-ui-settings-plugins"
+    ] },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
@@ -44,7 +48,7 @@
   },
   "scripts": {
     "check": "node --input-type=module -e \"import {readdirSync} from 'node:fs'; import {execFileSync} from 'node:child_process'; for(const file of ['client.js', ...['lib','test'].flatMap(d=>readdirSync(d).filter(f=>/\\.m?js$/.test(f)).map(f=>d+'/'+f))]) execFileSync(process.execPath,['--check',file],{stdio:'inherit'})\"",
-    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs test/voice-and-web-api.test.mjs",
+    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs test/voice-and-web-api.test.mjs test/session-lock-and-mimo.test.mjs",
     "test:live": "node --test test/uia-and-deskdive.live.test.mjs"
   }
 }

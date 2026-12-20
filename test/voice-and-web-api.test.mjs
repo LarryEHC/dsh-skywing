@@ -72,7 +72,7 @@ test('local 101, session negotiation, audio, interruptions, safe tool outputs an
     },
     async observeOnce() { return { activeWindow: { app: 'Demo' }, controls: [{ name: 'File' }], image: 'NOT_SHARED' }; },
   };
-  const voice = new DashScopeRealtimeVoice({ ...opts, orchestrator, connect: (_, key, handlers) => connect(url.replace('http:', 'ws:'), key, handlers) });
+  const voice = new DashScopeRealtimeVoice({ ...opts, orchestrator, config: { routeMode: 'direct_subbrain', speechOutputMode: 'realtime' }, connect: (_, key, handlers) => connect(url.replace('http:', 'ws:'), key, handlers) });
   t.after(() => { voice.stop(); peer?.destroy(); });
   voice.subscribe(e => events.push(e));
   await voice.start();
@@ -132,7 +132,7 @@ test('credential priority, private persistence and endpoint selection', async t 
 });
 
 test('Gemini setup, gated PCM, text, transcription, tool response and hot switch', async t => {
-  const opts = fixture(t), config = { kind: 'gemini-live', model: 'gemini-4-live', proxyUrl: 'http://127.0.0.1:1' };
+  const opts = fixture(t), config = { routeMode: 'direct_subbrain', speechOutputMode: 'realtime', kind: 'gemini-live', model: 'gemini-4-live', proxyUrl: 'http://127.0.0.1:1' };
   const sent = [], events = [];
   let receive, google = false;
   const voice = new DashScopeRealtimeVoice({ ...opts, config, orchestrator: { async runTask() { return { status: 'done' }; } },
@@ -205,12 +205,13 @@ test('authenticated web API: real HTTP hot update, discovery, redaction, SSE and
   assert.equal(configStore.get().subBrain.provider, 'example');
   const stream = await api('voice/events'), reader = stream.body.getReader();
   assert.match(new TextDecoder().decode((await reader.read()).value), /idle/);
-  assert.equal((await api('voice/start', {})).status, 200);
+  assert.equal((await api('lock/acquire', { sessionId: 's', tabId: 'a' })).status, 200);
+  assert.equal((await api('voice/start', { tabId: 'a' })).status, 200);
   assert.match(new TextDecoder().decode((await reader.read()).value), /connecting/);
   await reader.cancel();
   for (let i = 0; i < 40; i++) message(JSON.stringify({ type: 'response.text.delta', delta: secret + workspaceId }));
   assert.equal(voice.status().events.length, 30);
-  const task = orchestrator.runTask({ goal: secret });
+  const task = orchestrator.runTask({ goal: secret, ownerId: 's' });
   const signal = await started.next();
   for (const response of [posted, await api('config'), await api('status')]) {
     const text = await response.text(); assert.ok(!text.includes(secret) && !text.includes(workspaceId));

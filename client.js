@@ -4,6 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useEffect, useState, useRef } = require('react');
     const NS = 'dsh-skywing', API = '/skywing/api/';
     const zh = {
+      routeMode: '默认路由', speechOutputMode: '默认播报嘴', autoSend: '自动发送', mimoVoice: 'MiMo 音色', mimoBaseUrl: 'MiMo 接口地址', mimoModel: 'MiMo 模型',
       nav: 'Skywing 控屏与语音', desktop: '小脑与控屏设置', voice: '实时语音控屏', status: '运行状态与诊断',
       help: '配置指南', help1: '先选择 DSH 渠道（chatgpt、codex-link、antigravity、qianwen 等），再选支持视觉的模型。列表缺失时可手填 ID。',
       help2: '百炼：选北京或新加坡，填写对应 API Key。3.8 需要工作空间 ID，可自动检测；3.5 Flash 无需填写。',
@@ -23,6 +24,7 @@ window.__ModuleLoader__.load({
       dirty: '请先保存改动', stopped: '已发送急停', retry: '重新读取',
     };
     const en = {
+      routeMode: 'Default route', speechOutputMode: 'Default speech output', autoSend: 'Auto send', mimoVoice: 'MiMo voice', mimoBaseUrl: 'MiMo base URL', mimoModel: 'MiMo model',
       nav: 'Skywing Control', desktop: 'Sub-brain & desktop', voice: 'Realtime voice', status: 'Diagnostics',
       help: 'Setup guide', help1: 'Choose a DSH provider (chatgpt, codex-link, antigravity, qianwen) and a vision model, or enter IDs manually.',
       help2: 'DashScope: select Beijing or Singapore and use the matching API key. 3.8 needs a workspace ID (auto-detection supported); 3.5 Flash does not.',
@@ -64,27 +66,37 @@ window.__ModuleLoader__.load({
       const response = await fetch(API + path, { method: value === undefined ? 'GET' : 'POST', signal,
         headers: { 'content-type': binary ? 'application/octet-stream' : 'application/json' },
         body: binary ? value : JSON.stringify(value) });
-      if (!response.ok) throw new Error('Request rejected');
+      if (!response.ok) {
+        const reply = await response.json().catch(() => ({}));
+        // The host only returns fixed validation messages here, never upstream text or secrets.
+        throw Object.assign(new Error('Request rejected'), { status: response.status,
+          detail: typeof reply?.error === 'string' ? reply.error.slice(0, 120) : undefined, code: reply?.code });
+      }
       return response.json();
     }
+    const reason = (e, fallback) => e?.detail ? `${fallback}（${e.detail}）`
+      : e?.code === 'locked_by_other' ? 'Skywing 正在另一对话或标签页运行中。' : fallback;
+    // Chromium creates an AudioContext outside a user gesture as suspended; resume before every use.
+    const resume = ctx => ctx && ctx.state === 'suspended' ? Promise.resolve(ctx.resume?.()).catch(() => {}) : Promise.resolve();
 
     // One ordered upload at a time. Bound the queue so slow connections cannot replay stale commands.
-    function media(onError) {
-      const ctx = new AudioContext(), active = new Set(), controller = new AbortController();
+    // The AudioContext is shared for the tab lifetime so a gesture-unlocked context survives lease changes.
+    function media(lease, onError, playing, ctx) {
+      const active = new Set(), controller = new AbortController();
       const queue = [];
-      let stream, node, source, next = 0, uploading = false, closed = false, phase = 0, sum = 0, count = 0;
+      let playback = Promise.resolve(), epoch = 0, stream, node, source, next = 0, uploading = false, closed = false, phase = 0, sum = 0, count = 0;
       async function pump() {
         if (uploading) return;
         uploading = true;
-        try { while (!closed && queue.length) await api('voice/audio', queue.shift(), controller.signal); }
+        try { while (!closed && queue.length) await api('voice/audio' + lease, queue.shift(), controller.signal); }
         catch { if (!closed) onError(); } finally { uploading = false; }
       }
-      function flush() { for (const n of active) n.stop(); active.clear(); next = 0; }
+      function flush() { epoch++; playback = Promise.resolve(); playing(false); for (const n of active) n.stop(); active.clear(); next = 0; }
       function stopTracks() { stream?.getTracks().forEach(track => track.stop()); }
       return {
         flush,
         async acquire() {
-          await ctx.resume();
+          await resume(ctx);
           stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
           if (closed) { stopTracks(); return; }
           stream.getAudioTracks()[0].onended = onError;
@@ -108,75 +120,220 @@ window.__ModuleLoader__.load({
           };
           source.connect(node); node.connect(ctx.destination);
         },
-        play(audio) {
-          if (closed) return;
-          const bytes = Uint8Array.from(atob(audio), c => c.charCodeAt(0));
-          const pcm = new Int16Array(bytes.buffer), buffer = ctx.createBuffer(1, pcm.length, 24000);
-          const samples = buffer.getChannelData(0);
-          for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768;
-          const n = ctx.createBufferSource(); n.buffer = buffer; n.connect(ctx.destination);
-          active.add(n); n.onended = () => active.delete(n);
-          next = Math.max(next, ctx.currentTime + .015); n.start(next); next += buffer.duration;
+        play(audio, wav = false) {
+          const token = epoch;
+          playback = playback.then(async () => {
+            if (closed || epoch !== token) return;
+            await resume(ctx);
+            if (closed || epoch !== token) return;
+            const bytes = Uint8Array.from(atob(audio), c => c.charCodeAt(0));
+            let buffer;
+            if (wav) buffer = await ctx.decodeAudioData(bytes.buffer);
+            else {
+              const pcm = new Int16Array(bytes.buffer);
+              buffer = ctx.createBuffer(1, pcm.length, 24000);
+              const samples = buffer.getChannelData(0);
+              for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768;
+            }
+            if (closed || epoch !== token) return;
+            const n = ctx.createBufferSource(); n.buffer = buffer; n.connect(ctx.destination);
+            active.add(n); playing(true);
+            n.onended = () => { active.delete(n); if (!active.size) playing(false); };
+            next = Math.max(next, ctx.currentTime + .015); n.start(next); next += buffer.duration;
+          }).catch(() => { if (!closed && epoch === token) playing(false); });
         },
-        close() { closed = true; controller.abort(); flush(); node?.disconnect(); source?.disconnect(); stopTracks(); void ctx.close(); },
+        close() { closed = true; controller.abort(); flush(); node?.disconnect(); source?.disconnect(); stopTracks(); },
       };
     }
 
+    const TAB_ID = window.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}-${Math.random()}`;
+    const query = '?tabId=' + TAB_ID;
+    const lease = lock => query + '&lease=' + lock.lockedAt;
+    const owns = lock => lock.locked && lock.ownerTabId === TAB_ID;
+    const routes = [{ id: 'conversation', name: '对话+控屏' }, { id: 'direct_subbrain', name: '极速纯控屏' }, { id: 'escort_only', name: '0费护航' }];
+    const mouths = [{ id: 'mimo', name: '小米 MiMo (免费)' }, { id: 'mute', name: '静音省钱' }, { id: 'realtime', name: 'Realtime 原生' }];
+
+    // Only the plugin lifetime owns the SSE stream and microphone. React views are subscribers.
+    const skywingTabRuntime = (() => {
+      let ctx, stream, mic, composer, audio, pending = '', connected = false;
+      const opened = new Set();
+      let snapshot = { lock: { locked: false }, state: 'idle', entries: [], main: 'idle' };
+      const listeners = new Set();
+      function update(patch) {
+        snapshot = { ...snapshot, ...patch };
+        for (const notify of listeners) notify(snapshot);
+      }
+      const service = name => ctx.get?.(name) ?? ctx[name];
+      function open(id) {
+        for (const name of ['uiWorkspace', 'navigation', 'workspaces']) {
+          const ui = service(name);
+          if (typeof ui?.openSession === 'function') return ui.openSession(id);
+        }
+        update({ error: '请从会话列表打开控屏对话' });
+      }
+      function closeMic() { const old = mic; mic = undefined; old?.close(); }
+      function failed(e) { update({ error: reason(e, 'Skywing 操作失败，请检查连接和配置。') }); }
+      function sound() {
+        if (!audio || audio.state === 'closed') audio = new AudioContext();
+        return audio;
+      }
+      // Call synchronously from a click so the context is created or resumed inside the user gesture.
+      function unlockAudio() { try { void resume(sound()); } catch { /* No Web Audio: playback stays silent. */ } }
+      function ready(ms = 2000) {
+        if (connected || !stream) return Promise.resolve(connected);
+        return new Promise(done => {
+          const finish = ok => { clearTimeout(timer); opened.delete(finish); done(ok); };
+          const timer = setTimeout(finish, ms, false);
+          opened.add(finish);
+        });
+      }
+      function stop(emergency = false) {
+        const { lock } = snapshot;
+        closeMic();
+        return api(emergency ? 'emergency-stop' : 'lock/release' + lease(lock), {}).catch(failed);
+      }
+      async function listen(lock) {
+        let m;
+        const fail = e => {
+          if (mic !== m) return;
+          closeMic();
+          update({ error: reason(e, '麦克风或实时连接失败，请检查权限与凭据后重试。') });
+          void api('voice/stop' + lease(lock), {}).catch(failed);
+        };
+        try {
+          m = mic = media(lease(lock), fail, playing => update({ playing }), sound());
+          if (lock.routeMode === 'escort_only') return;
+          await m.acquire();
+          if (m !== mic) return;
+          await api('voice/start' + lease(lock), {});
+          if (m === mic) m.begin();
+        } catch (e) { fail(e); }
+      }
+      function bind(lock) {
+        const prev = snapshot.lock;
+        const mouth = prev.speechOutputMode !== lock.speechOutputMode;
+        const changed = prev.lockedAt !== lock.lockedAt || prev.routeMode !== lock.routeMode || mouth;
+        // Escort mode has no microphone or Realtime session: switching MiMo and mute only drops queued audio.
+        const keep = mic && owns(lock) && lock.routeMode === 'escort_only' && prev.lockedAt === lock.lockedAt && prev.routeMode === lock.routeMode;
+        if (changed && !keep) closeMic();
+        else if (mouth) mic?.flush();
+        if (prev.lockedAt !== lock.lockedAt) pending = '';
+        update({ lock, ...(changed && { main: 'idle', playing: false, error: '', entries: [], subtitle: '' }) });
+        if (owns(lock) && ((changed && !keep) || !mic)) void listen(lock);
+      }
+      async function deliver({ text, sessionId, final }) {
+        const { lock } = snapshot;
+        if (!owns(lock) || sessionId !== lock.sessionId || !final || lock.routeMode !== 'conversation') return;
+        const view = composer?.sessionId === sessionId ? composer : null;
+        const actions = view?.inputActions;
+        if (!lock.autoSend) {
+          if (actions?.setDraft) {
+            // Track the draft locally: React has not re-rendered between two quick utterances.
+            view.draft = [view.draft, text].filter(Boolean).join('\n');
+            actions.setDraft(view.draft);
+          } else pending = [pending, text].filter(Boolean).join('\n');
+          return;
+        }
+        // 1. The session binding works whichever conversation is visible and never touches the composer draft.
+        let session;
+        try { session = service('sessions')?.binding?.(sessionId)?.session; } catch { session = undefined; }
+        if (typeof session?.prompt === 'function') {
+          await session.prompt([{ type: 'text', text }], view?.running || session.running ? 'steer' : undefined);
+          return;
+        }
+        // 2. The visible composer, only when it holds no manual draft. Let React commit before submitting.
+        if (actions?.setDraft && actions.submit && !view.running && !view.draft) {
+          actions.setDraft(text);
+          view.draft = text;
+          await new Promise(done => setTimeout(done, 0));
+          if (snapshot.lock.lockedAt !== lock.lockedAt) return;
+          if (await actions.submit() !== false) { if (composer === view) view.draft = ''; return; }
+        }
+        // 3. The host route.
+        if (lock.lockedAt === snapshot.lock.lockedAt) await api('session/dispatch' + lease(lock), { sessionId, tabId: TAB_ID, text });
+      }
+      function receive(type, e) {
+        if (type === 'lock') return bind(e);
+        if (type === 'desktop') update({ running: e.running });
+        if (type === 'state') {
+          update({ state: e.state });
+          if (e.state === 'error') { closeMic(); failed(); }
+        }
+        if (type === 'main_turn') update({ main: e.state });
+        if (type === 'barge_in') { mic?.flush(); update({ main: 'idle' }); }
+        if (type === 'utterance') { void deliver(e).catch(() => update({ error: '未能发送到控屏对话，请检查会话。' })); return; }
+        if (type === 'audio_delta' && snapshot.lock.speechOutputMode === 'realtime') mic?.play(e.audio);
+        if (type === 'tts_audio' && snapshot.lock.speechOutputMode === 'mimo') {
+          mic?.play(e.data, true); update({ subtitle: e.caption });
+        }
+        if (e.text) {
+          const entries = snapshot.entries.slice(-29), last = entries.at(-1);
+          if (last?.role === 'assistant' && e.role === 'assistant') entries[entries.length - 1] = { ...e, text: (last.text + e.text).slice(-2000) };
+          else if (last?.role === 'user' && last.final === false && e.role === 'user') entries[entries.length - 1] = e;
+          else entries.push(e);
+          update({ entries, subtitle: entries.at(-1).text });
+        }
+      }
+      return {
+        init(context) {
+          ctx = context;
+          if (typeof EventSource === 'undefined' || stream) return;
+          stream = new EventSource(API + 'events' + query);
+          stream.onopen = () => { connected = true; update({ error: '' }); for (const finish of [...opened]) finish(true); };
+          stream.onerror = () => { connected = false; update({ error: '正在重连 Skywing…' }); };
+          for (const type of ['lock', 'state', 'desktop', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'tts_audio']) {
+            stream.addEventListener(type, event => receive(type, JSON.parse(event.data)));
+          }
+          return () => {
+            connected = false; stream.close(); stream = undefined; closeMic();
+            for (const finish of [...opened]) finish(false);
+            const old = audio; audio = undefined; void Promise.resolve(old?.close?.()).catch(() => {});
+          };
+        },
+        read: () => snapshot,
+        subscribe(fn) { listeners.add(fn); fn(snapshot); return () => listeners.delete(fn); },
+        view(value) {
+          composer = value;
+          if (pending && value.sessionId === snapshot.lock.sessionId && value.inputActions?.setDraft) {
+            const text = pending; pending = '';
+            value.inputActions.setDraft([value.draft, text].filter(Boolean).join('\n'));
+          }
+          return () => { if (composer === value) composer = undefined; };
+        },
+        async start(sessionId, sessionTitle) {
+          unlockAudio();
+          // An early click right after page load waits for the event stream instead of failing.
+          if (!await ready()) return failed();
+          try {
+            const result = await api(sessionId ? 'lock/acquire' : 'lock/create-and-acquire', { tabId: TAB_ID, sessionId, sessionTitle });
+            if (!sessionId) await open(result.sessionId);
+          } catch (e) { failed(e); }
+        },
+        open, release: () => stop(), emergency: () => stop(true),
+        options: patch => { unlockAudio(); return api('lock/options' + lease(snapshot.lock), patch).catch(failed); },
+      };
+    })();
+    function useRuntime() {
+      const [value, set] = useState(skywingTabRuntime.read);
+      useEffect(() => skywingTabRuntime.subscribe(set), []);
+      return value;
+    }
     function Panel({ t }) {
       const [tab, setTab] = useState('desktop'), [data, setData] = useState(), [patch, setPatch] = useState({});
-      const [secrets, setSecrets] = useState({ dashscope: '', gemini: '' }), [notice, notify] = useState(''), [status, setStatus] = useState({});
-      const [state, setState] = useState('idle'), [entries, setEntries] = useState([]), [utterance, setUtterance] = useState('');
-      const mic = useRef(), feed = useRef(), live = useRef(false);
-      const dirty = !!secrets.dashscope || !!secrets.gemini || !!Object.keys(patch).length;
-      const failed = () => notify(t('error'));
+      const [secrets, setSecrets] = useState({ dashscope: '', gemini: '', mimo: '' }), [notice, notify] = useState(''), [status, setStatus] = useState({});
+      const { state, entries, lock, error } = useRuntime();
+      const [utterance, setUtterance] = useState('');
+      const feed = useRef();
+      const dirty = Object.values(secrets).some(Boolean) || !!Object.keys(patch).length;
+      const failed = e => notify(reason(e, t('error')));
       const load = () => api('config').then(setData).catch(failed);
-      function release() { const m = mic.current; mic.current = null; m?.close(); return m; }
-      function stop(emergency = false) {
-        release();
-        api(emergency ? 'emergency-stop' : 'voice/stop', {}).then(() => { if (emergency) notify(t('stopped')); }).catch(failed);
-      }
-      async function start() {
-        if (mic.current) return;
-        notify('');
-        let m;
-        try {
-          m = media(() => { if (mic.current === m) { stop(); failed(); } });
-          mic.current = m;
-          await m.acquire();
-          if (mic.current !== m) return;
-          if (!live.current) throw new Error('No event stream');
-          await api('voice/start', {});
-          if (mic.current !== m) { await api('voice/stop', {}); return; }
-          m.started = true; m.begin();
-        } catch { if (mic.current === m) { if (m?.started) stop(); else release(); failed(); } }
-      }
       useEffect(() => {
         load();
         let gone = false;
         const refresh = () => api('status').then(s => { if (!gone) setStatus(s); }).catch(failed);
         refresh();
         const timer = setInterval(refresh, 3500);
-        const stream = new EventSource(API + 'voice/events');
-        stream.onopen = () => { live.current = true; };
-        stream.onerror = () => { live.current = false; if (mic.current) { stop(); failed(); } };
-        stream.onmessage = ({ data }) => {
-          const e = JSON.parse(data);
-          if (e.type === 'audio_delta') mic.current?.play(e.audio);
-          if (e.type === 'barge_in') mic.current?.flush();
-          if (e.type === 'state') {
-            setState(e.state);
-            if (e.state === 'error' || (e.state === 'idle' && mic.current?.started)) release();
-          }
-          if (e.text) setEntries(prev => {
-            const lines = prev.slice(-29), last = lines.at(-1);
-            if (last?.role === 'assistant' && e.role === 'assistant') lines[lines.length - 1] = { ...e, text: (last.text + e.text).slice(-2000) };
-            else lines.push(e);
-            return lines;
-          });
-        };
-        const leave = () => { if (release()) fetch(API + 'voice/stop', { method: 'POST', keepalive: true }).catch(() => {}); };
-        window.addEventListener('pagehide', leave);
-        return () => { gone = true; clearInterval(timer); stream.close(); leave(); window.removeEventListener('pagehide', leave); };
+        return () => { gone = true; clearInterval(timer); };
       }, []);
       useEffect(() => { if (feed.current) feed.current.scrollTop = feed.current.scrollHeight; }, [entries, tab]);
       const button = (text, onClick, className = '', disabled = false) => h('button', { type: 'button', className, disabled, onClick }, text);
@@ -200,24 +357,27 @@ window.__ModuleLoader__.load({
       }
       const toggle = (label, group, key) => h('label', { className: 'row' }, h('input', { type: 'checkbox', checked: value(group, key), onChange: e => change(group, key, e.target.checked) }), t(label));
       const number = (label, key, max) => field(label, 'subBrain', key, null, false, { type: 'number', min: 1, max, onChange: e => change('subBrain', key, Number(e.target.value)) });
-      const reset = () => { setPatch({}); setSecrets({ dashscope: '', gemini: '' }); notify(''); };
+      const reset = () => { setPatch({}); setSecrets({ dashscope: '', gemini: '', mimo: '' }); notify(''); };
       const save = async () => {
         try {
           const body = { config: patch };
           if (secrets.dashscope.trim()) body.dashscopeApiKey = secrets.dashscope.trim();
           if (secrets.gemini.trim()) body.geminiApiKey = secrets.gemini.trim();
+          if (secrets.mimo.trim()) body.mimoApiKey = secrets.mimo.trim();
           const result = await api('config', body);
           setData({ ...data, ...result }); reset(); notify(t('saved'));
-        } catch { failed(); }
+        } catch (e) { failed(e); }
       };
-      const emergency = button(t('emergency'), () => stop(true), 'danger');
+      const emergency = button('停止并释放', skywingTabRuntime.emergency, 'danger');
       const badge = h('span', { className: 'badge' }, t(state === 'error' ? 'failure' : state));
       const controls = h('div', { className: 'row' }, button(t('save'), save, 'primary', !dirty), button(t('discard'), reset, '', !dirty), dirty && h('small', null, t('dirty')));
       return h('section', { className: 'sky-m2' }, h('style', null, css),
-        h('div', { className: 'row' }, h('h2', null, t('nav')), badge, tab !== 'voice' && emergency),
+        h('div', { className: 'row' }, h('h2', null, t('nav')), badge,
+          lock.locked ? '锁定：' + (lock.sessionTitle || lock.sessionId) : '未锁定',
+          button('新建控屏对话', () => skywingTabRuntime.start(), 'primary', dirty || lock.locked), emergency),
         h('details', null, h('summary', null, t('help')), h('ol', null, ...[1, 2, 3, 4].map(n => h('li', { key: n }, t('help' + n))))),
         h('nav', { className: 'row' }, ...['desktop', 'voice', 'status'].map(id => button(t(id), () => setTab(id), tab === id ? 'primary' : ''))),
-        notice && h('p', { role: 'status' }, notice),
+        (error || notice) && h('p', { role: 'status' }, error || notice),
         tab === 'desktop' && h('article', { className: 'fields' },
           field('provider', 'subBrain', 'provider', data.providers, true), field('model', 'subBrain', 'model', data.models[value('subBrain', 'provider')] ?? [], true),
           field('effort', 'subBrain', 'reasoningEffort', ['none', 'low', 'medium', 'high']), field('safety', 'safety', 'mode', ['tiered', 'step-confirm', 'unrestricted']),
@@ -225,8 +385,10 @@ window.__ModuleLoader__.load({
           number('batch', 'maxBatchActions', 10), number('steps', 'defaultMaxSteps', 50), field('path', 'actuator', 'binaryPath')),
         tab === 'voice' && h('div', { className: 'row' },
           h('span', { className: 'badge' }, `${t('credDashscope')}: ${dsCred?.configured ? `${t('detected')} · ${dsCred.source}` : t('empty')}`),
-          h('span', { className: 'badge' }, `${t('credGemini')}: ${gmCred?.configured ? `${t('detected')} · ${gmCred.source}` : t('empty')}`)),
+          h('span', { className: 'badge' }, `${t('credGemini')}: ${gmCred?.configured ? `${t('detected')} · ${gmCred.source}` : t('empty')}`),
+          h('span', { className: 'badge' }, '小米 MiMo: ' + (data.mimoCredential?.configured ? (data.mimoCredential.source === 'voice-mode' ? '已复用 · voice-mode' : '已检测 · ' + data.mimoCredential.source) : '未配置'))),
         tab === 'voice' && h('article', { className: 'fields' },
+          field('routeMode', 'voice', 'routeMode', routes), field('speechOutputMode', 'voice', 'speechOutputMode', mouths), toggle('autoSend', 'voice', 'autoSend'),
           field('kind', 'voice', 'kind', [{ id: kinds[0], name: 'DashScope · Qwen Omni' }, { id: kinds[1], name: 'Gemini Live' }]),
           field('model', 'voice', 'model', presets[Number(gemini)], true),
           gemini ? field('proxy', 'voice', 'proxyUrl', null, false, { placeholder: 'http://127.0.0.1:18002' }) : field('region', 'voice', 'region', ['beijing', 'singapore']),
@@ -240,27 +402,79 @@ window.__ModuleLoader__.load({
               placeholder: cred?.configured ? `${t('detected')} · ${cred.source}` : t('empty'),
               onChange: e => setSecrets(prev => ({ ...prev, [gemini ? 'gemini' : 'dashscope']: e.target.value })),
             }))),
+        tab === 'voice' && h('article', null, h('strong', null, '小米 MiMo 免费语音输出配置'),
+          h('div', { className: 'fields' },
+            h('label', null, '小米 MiMo API Key', h('input', { type: 'password', autoComplete: 'new-password', value: secrets.mimo,
+              placeholder: '留空保留或自动复用', onChange: e => setSecrets(prev => ({ ...prev, mimo: e.target.value })) })),
+            field('mimoVoice', 'voice', 'mimoVoice', null, false, { placeholder: data.mimoCredential?.voice || 'mimo_default' }),
+            field('mimoBaseUrl', 'voice', 'mimoBaseUrl', null, false, { placeholder: 'https://api.xiaomimimo.com/v1' }),
+            field('mimoModel', 'voice', 'mimoModel', null, false, { placeholder: 'mimo-v2.5-tts' })),
+          h('ol', null,
+            h('li', null, '打开', h('a', { href: 'https://platform.xiaomimimo.com', target: '_blank', rel: 'noreferrer' }, '小米 MiMo 开放平台'), '登录并创建免费 API Key（额度以平台为准）。'),
+            h('li', null, '粘贴到上方「小米 MiMo API Key」并保存。密钥仅存于本机 ~/.dsh/skywing/secrets.json，不写入仓库，仅向所配置的语音接口发送鉴权。更换自定义地址时请重新输入密钥。'),
+            h('li', null, '将播报嘴设为「小米 MiMo（免费）」，实时语音仅收音转字，主脑回复交给 MiMo 朗读。已配置 dsh-voice-mode 可直接复用，无需重填。'))),
         tab !== 'status' && controls,
         tab === 'voice' && h('small', null, t('privacy')),
-        tab === 'voice' && h('div', { className: 'row large' }, button(t('start'), start, 'primary', dirty || !['error', 'idle'].includes(state)), button(t('stop'), () => stop()), emergency),
+        tab === 'voice' && lock.locked && h(Dock, {}),
         tab === 'voice' && h('article', { className: 'feed', ref: feed, role: 'log' }, ...entries.map((e, i) => h('p', { key: i }, t(e.role || 'action'), ': ', e.text))),
         tab === 'voice' && h('div', { className: 'row' }, h('input', { value: utterance, onChange: e => setUtterance(e.target.value), placeholder: t('send') }),
-          button(t('send'), () => api('voice/text', { text: utterance }).then(() => setUtterance('')).catch(failed), '', !utterance || !mic.current?.started)),
+          button(t('send'), () => api('voice/text' + lease(lock), { text: utterance }).then(() => setUtterance('')).catch(failed), '', !utterance || !owns(lock) || lock.routeMode !== 'direct_subbrain' || state === 'idle')),
         tab === 'status' && h('article', null, h('p', null, t('mutex'), ': ', t(status.mutex?.locked ? 'busy' : 'idle')),
           h('p', null, 'DeskDive: ', t(status.actuator?.running ? 'running' : 'off')),
           h('p', null, 'UIA: ', t(!status.uia?.supported ? 'unsupported' : status.uia.enabled ? 'on' : 'off')),
-          button(t('test'), () => api('voice/test', {}).then(() => notify('HTTP 101 · Switching Protocols')).catch(failed), 'primary', dirty), dirty && t('dirty')));
+          button(t('test'), () => api('voice/test' + query, {}).then(() => notify('HTTP 101 · Switching Protocols')).catch(failed), 'primary', dirty), dirty && t('dirty')));
+    }
+    function Button({ sessionId, useSession, useInput, inputActions }) {
+      const { lock, error } = useRuntime();
+      const active = owns(lock) && sessionId === lock.sessionId;
+      const disabled = lock.locked && !active;
+      const running = typeof useSession === 'function' && useSession(s => s?.running ?? false);
+      const title = typeof useSession === 'function' ? useSession(s => s?.title) : undefined;
+      const draft = typeof useInput === 'function' ? useInput(s => s?.draft ?? '') : '';
+      useEffect(() => active ? skywingTabRuntime.view({ sessionId, inputActions, running, draft }) : undefined,
+        [active, sessionId, inputActions, running, draft]);
+      const label = disabled ? 'Skywing 正在另一对话运行中，请先停止后再切换' : active ? '控屏中 · 点击停止' : '开启 Skywing 控屏';
+      const style = { border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 14, padding: '4px 8px',
+        background: active ? '#087969' : 'transparent', color: active ? 'white' : 'inherit', fontSize: 12,
+        boxShadow: active ? '0 0 9px #16be9e66' : undefined, opacity: disabled ? .45 : 1, cursor: disabled ? 'default' : 'pointer' };
+      return h('span', { style: { display: 'inline-flex', gap: 3, alignItems: 'center' } },
+        h('button', { type: 'button', style, disabled: !!disabled, title: label, 'aria-label': label,
+          onClick: disabled ? undefined : active ? skywingTabRuntime.release : () => skywingTabRuntime.start(sessionId, title) }, active ? label : 'Skywing'),
+        !lock.locked && h('button', { type: 'button', title: '新建控屏对话', 'aria-label': '新建控屏对话', style, onClick: () => skywingTabRuntime.start() }, '+'),
+        !lock.locked && error && h('small', { role: 'alert' }, error));
+    }
+    function Dock({ sessionId }) {
+      const { lock, state, main, playing, running, subtitle, error } = useRuntime();
+      if (!lock.locked) return null;
+      const disabled = !owns(lock);
+      const label = running || state === 'executing' ? '控屏执行中' : playing && lock.speechOutputMode === 'mimo' ? 'MiMo 播报中'
+        : main === 'thinking' ? '主脑处理中' : lock.routeMode === 'escort_only' ? '0费护航中' : state === 'speaking' ? '实时播报中'
+        : state === 'listening' ? '聆听中' : state === 'connecting' ? '连接中' : '语音未连接';
+      const select = (key, name, options) => h('select', { value: lock[key], disabled, title: name, 'aria-label': name,
+        onChange: e => skywingTabRuntime.options({ [key]: e.target.value }) }, ...options.map(o => h('option', { key: o.id, value: o.id }, o.name)));
+      return h('div', { className: 'sky-m2', style: { fontSize: 12, gap: 4 } }, h('style', null, css),
+        h('div', { className: 'row' }, h('span', { className: 'badge' }, label),
+          h('strong', { title: lock.sessionId, style: { maxWidth: 155, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, lock.sessionTitle || lock.sessionId),
+          sessionId !== lock.sessionId && h('button', { type: 'button', onClick: () => skywingTabRuntime.open(lock.sessionId) }, '回到控屏对话'),
+          h('button', { type: 'button', className: 'danger', style: { marginLeft: 'auto' }, onClick: skywingTabRuntime.emergency }, '停止并释放')),
+        h('div', { className: 'row' }, select('routeMode', '路由模式', routes), select('speechOutputMode', '播报嘴', mouths),
+          h('label', { className: 'row' }, h('input', { type: 'checkbox', disabled, checked: lock.autoSend,
+            onChange: e => skywingTabRuntime.options({ autoSend: e.target.checked }) }), '自动发送'),
+          (error || subtitle) && h('small', { role: 'status', style: { overflowWrap: 'anywhere' } }, error || subtitle.slice(-140))));
     }
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }));
+        ctx.effect(() => skywingTabRuntime.init(ctx));
         const translate = ctx.locale.bind(NS);
         const t = key => { const text = translate(key); return !text || text === key ? zh[key] : text; };
         const common = { locale: NS, inject: () => ({ t }) };
         ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({ ...common, name: 'plugins.bundle.config', key: NS },
           (props = {}) => props.view === 'summary' ? null : h(Panel, { t })));
         ctx.slots.inject('settings.section', () => ctx.slots.register({ ...common, name: 'settings.section', id: 'skywing', order: 65, label: () => t('nav') }, () => h(Panel, { t })));
+        ctx.slots.inject('conversation.input.right', () => ctx.slots.register({ name: 'conversation.input.right', id: 'dsh-skywing-btn', order: 85 }, Button));
+        ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({ name: 'conversation.input.dock', id: 'dsh-skywing-dock', order: 15 }, Dock));
       },
     };
   },
