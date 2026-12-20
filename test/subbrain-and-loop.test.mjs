@@ -312,3 +312,43 @@ test('chained non-spatial action (click -> text) clears stale observation_id to 
   assert.equal(f.calls[1][1].scene_revision, 1);
   assert.equal(f.calls[1][1].seq, 2);
 });
+
+test('volatile rowConfig hot-switches subBrain provider/model/effort and per-call override takes precedence', async () => {
+  const requests = [];
+  const rowConfig = { subBrainProvider: 'chatgpt', subBrainModel: 'gpt-6.1-terra', subBrainReasoningEffort: 'none' };
+  const f = fixture();
+  const ctx = {
+    get(key) {
+      if (key === 'llm') {
+        return {
+          async *stream(req) {
+            requests.push(req);
+            yield { type: 'text-delta', text: JSON.stringify(done) };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+  const api = apply(ctx, rowConfig, { actuator: f.actuator, uiaProvider: f.uiaProvider, dshHome: 'test/no-config' });
+  await api.runTask({ goal: 'Step A' });
+  assert.equal(requests[0].provider, 'chatgpt');
+  assert.equal(requests[0].model, 'gpt-6.1-terra');
+  assert.equal(requests[0].reasoningEffort, 'none');
+
+  // Hot-mutate volatile rowConfig (just like DSH Settings UI does without restarting plugin)
+  rowConfig.subBrainProvider = 'codex-link';
+  rowConfig.subBrainModel = 'gpt-6.1-terra';
+  rowConfig.subBrainReasoningEffort = 'low';
+  await api.runTask({ goal: 'Step B' });
+  assert.equal(requests[1].provider, 'codex-link');
+  assert.equal(requests[1].reasoningEffort, 'low');
+
+  // Per-call override takes precedence over Settings UI
+  await api.runTask({ goal: 'Step C', provider: 'qianwen', model: 'gui-plus', reasoningEffort: 'medium' });
+  assert.equal(requests[2].provider, 'qianwen');
+  assert.equal(requests[2].model, 'gui-plus');
+  assert.equal(requests[2].reasoningEffort, 'medium');
+  await api.dispose();
+});
