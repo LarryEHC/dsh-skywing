@@ -969,3 +969,47 @@ test('SessionLock: a repeated pause is idempotent and cannot break a resume wait
   const result = await resumed;
   assert.equal(result.ok, true); assert.equal(lock.status().paused, false); assert.equal(stops, 1);
 });
+
+test('DashScope: cancelled response drops queued function_call_arguments.done instead of replying to a dead call_id', async t => {
+  let runs = 0, receive;
+  const sent = [];
+  const voice = new DashScopeRealtimeVoice({
+    ...fixture(t),
+    orchestrator: {
+      observeOnce: async () => { runs++; return { activeWindow: { app: 'a', title: 't' }, controls: [] }; },
+      emergencyStop: async () => {},
+    },
+    connect: (_, __, handlers) => {
+      receive = data => handlers.message(JSON.stringify(data));
+      return { send: packet => sent.push(packet), close() {} };
+    },
+  });
+  await voice.start({ routeMode: 'realtime_butler', speechOutputMode: 'realtime', sessionId: 'A' });
+  const before = sent.length;
+  receive({ type: 'response.created', response: { id: 'resp_cancelled' } });
+  receive({ type: 'response.function_call_arguments.done', response_id: 'resp_cancelled', call_id: 'call_dead', name: 'observe_desktop', arguments: '{}' });
+  assert.equal(runs, 0, 'waits for response.done before executing DashScope tool call');
+  receive({ type: 'response.done', response: { id: 'resp_cancelled', status: 'cancelled' } });
+  await tick();
+  assert.equal(runs, 0, 'cancelled tool call is never executed');
+  assert.equal(sent.length, before, 'no function_call_output sent for cancelled call_id');
+  // Completed response executes and submits function_call_output + response.create.
+  receive({ type: 'response.created', response: { id: 'resp_ok' } });
+  receive({ type: 'response.function_call_arguments.done', response_id: 'resp_ok', call_id: 'call_live', name: 'observe_desktop', arguments: '{}' });
+  receive({ type: 'response.done', response: { id: 'resp_ok', status: 'completed' } });
+  await tick();
+  assert.equal(runs, 1);
+  assert.equal(sent.at(-2)?.item?.call_id, 'call_live');
+  assert.equal(sent.at(-1)?.type, 'response.create');
+});
+
+test('DashScope: recoverable call_id error keeps live voice session open; fatal error still ends it', async t => {
+  const { voice, receive } = socketFixture(t);
+  await voice.start({ routeMode: 'realtime_butler', speechOutputMode: 'realtime', sessionId: 'A' });
+  receive({ type: 'error', error: { type: 'invalid_request_error', message: 'Unknown function call id: call_543ffcea355e4380a1287fba' } });
+  assert.equal(voice.status().state, 'listening', 'recoverable turn error does not kill the live session');
+  assert.ok(voice.status().events.some(e => e.type === 'action' && /语音服务提示：Unknown function call id/.test(e.text)));
+  receive({ type: 'error', error: { message: "Voice 'Cherry' is not supported." } });
+  assert.equal(voice.status().state, 'error', 'fatal error still terminates the session');
+  assert.ok(voice.status().events.some(e => e.type === 'action' && /语音服务错误：Voice 'Cherry'/.test(e.text)));
+});
