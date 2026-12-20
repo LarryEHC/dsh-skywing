@@ -370,3 +370,30 @@ test('async ask_main_brain + MiMo: raw background stream stays silent and the re
   assert.equal(f.updates().length, 1, 'the result is injected once');
   assert.deepEqual(f.voice.status().events.filter(x => x.type === 'main_brain_bg').map(x => x.state), ['running', 'idle']);
 });
+
+test('DSH 0.3 sessionController.prompt(request, signal): always supplies an AbortSignal to both mainBrain and session/dispatch', async t => {
+  const calls = [];
+  const f = fixture(t, {
+    sessionController: {
+      async prompt(request, signal) {
+        // Mirrors real DSH 0.3 SessionController.prompt which calls signal.throwIfAborted() unconditionally.
+        signal.throwIfAborted();
+        calls.push({ request, signal });
+        return { accepted: true };
+      },
+    },
+  });
+  await f.request('lock/acquire', { ...owner, routeMode: 'realtime_butler' });
+  await f.request('voice/start', owner);
+  f.ask('sig1', '联网查攻略'); await tick();
+  assert.equal(f.output('sig1').status, 'dispatched');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].request.sessionId, 'bound');
+  assert.equal(calls[0].request.mode, 'queue');
+  assert.equal(typeof calls[0].signal?.throwIfAborted, 'function');
+  // Also verify conversation session/dispatch supplies a valid AbortSignal.
+  await f.request('lock/options', { ...owner, routeMode: 'conversation' });
+  await f.request('session/dispatch', { ...owner, text: '直接发送' });
+  assert.equal(calls.length, 2);
+  assert.equal(typeof calls[1].signal?.throwIfAborted, 'function');
+});
