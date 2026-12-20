@@ -213,3 +213,44 @@ test('Cordis registers all handlers, returns a durable observe attachment and di
   assert.equal(registry.size, 0);
   assert.equal(ctx.skywing, undefined);
 });
+
+test('DshLlmSubBrain uses durable attachment refs via attachments.saveImage and memoizes frames', async () => {
+  const saved = [];
+  const requests = [];
+  const ctx = {
+    get(key) {
+      if (key === 'attachments') {
+        return {
+          async saveImage({ data, mediaType }) {
+            const ref = { attachmentId: `att-${saved.length + 1}`, mediaType, bytes: data.length, width: 1280, height: 720 };
+            saved.push(ref);
+            return ref;
+          },
+        };
+      }
+      if (key === 'llm') {
+        return {
+          async *stream(req) {
+            requests.push(req);
+            yield { type: 'text-delta', text: '{"thought":"ok","status":"done","summary":"done","actions":[]}' };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+  const brain = new DshLlmSubBrain(ctx);
+  const frame1 = { image: { mimeType: 'image/jpeg', base64: Buffer.from('jpeg-1').toString('base64') } };
+  const frame2 = { image: { mimeType: 'image/jpeg', base64: Buffer.from('jpeg-2').toString('base64') } };
+  await brain.decide({ goal: 'Test 1', frames: [frame1], controls: [], sessionId: 'skywing-s1' });
+  await brain.decide({ goal: 'Test 2', frames: [frame1, frame2], controls: [], sessionId: 'skywing-s1' });
+  assert.equal(saved.length, 2, 'frame1 should be memoized and not re-saved');
+  const imgBlocks = requests[1].messages[0].content.filter((b) => b.type === 'image');
+  assert.equal(imgBlocks.length, 2);
+  assert.equal(imgBlocks[0].attachment.attachmentId, 'att-1');
+  assert.equal(imgBlocks[1].attachment.attachmentId, 'att-2');
+  assert.equal(imgBlocks[0].url, undefined);
+  assert.equal(requests[1].sessionId, 'skywing-s1');
+  assert.equal(requests[1].purpose, 'skywing-subbrain');
+});
