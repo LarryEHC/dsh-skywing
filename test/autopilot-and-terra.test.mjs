@@ -274,6 +274,31 @@ test('typed commands and VAD boundaries re-arm dispatch; stale calls of the stop
   }
 });
 
+test('superseded DashScope tool calls skip stale function_call_output and response.create; benign notices keep autopilot alive', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const gate = Promise.withResolvers(), d = desktop();
+  d.orchestrator.subBrain.groundPoint = () => gate.promise;
+  const f = fixture(t, { ...d, onAutopilotPulse: () => ({}) }); await f.voice.start(owner);
+  // 1. Slow Terra grounding in flight when server_vad commits a newer user turn -> DashScope drops the old call_id.
+  f.message({ type: 'response.created', response: { id: 'r1' } });
+  f.message({ type: 'response.function_call_arguments.done', name: 'fast_act', call_id: 'old-call', response_id: 'r1', arguments: JSON.stringify(click) });
+  f.done('r1'); await tick();
+  const before = f.sent.length;
+  f.message({ type: 'input_audio_buffer.committed' });
+  f.message({ type: 'response.created', response: { id: 'r2' } });
+  gate.resolve(aim); await tick();
+  assert.equal(f.sent.slice(before).some(p => p.item?.type === 'function_call_output' || p.type === 'response.create'), false);
+  f.done('r2');
+  // 2. Non-superseded call right after still replies normally.
+  d.orchestrator.subBrain.groundPoint = () => aim;
+  assert.equal((await f.call('fast_act', click, true)).executed, true);
+  // 3. Recoverable notices (e.g. audio-before-image primer) must not kill an active autopilot run.
+  await f.start(); f.done();
+  f.message({ type: 'error', error: { message: 'Error append image before append audio.' } });
+  assert.equal(f.voice.autopilotStatus().active, true);
+  assert.equal(f.voice.status().state, 'listening');
+});
+
 test('Gemini closes a pending transcript before a tool call and declares M6 tool schemas', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const d = desktop(), f = fixture(t, { ...d, config: { kind: 'gemini-live' } }); await f.voice.start(owner);
