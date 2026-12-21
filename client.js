@@ -709,7 +709,7 @@ window.__ModuleLoader__.load({
             ...(data.workspaces ?? []).map(({ id, name, path }) => ({ id, name: path && name !== path ? name + ' · ' + path : name || path || id }))]),
           field('mainFolder', 'mainBrain', 'cwd', null, false, { placeholder: t('folderHint') }),
           field('mainProvider', 'mainBrain', 'provider', [{ id: '', name: t('keepModel') }, ...(data.providers ?? [])]),
-          field('mainModel', 'mainBrain', 'model', data.models[value('mainBrain', 'provider')] ?? [], true),
+          field('mainModel', 'mainBrain', 'model', value('mainBrain', 'provider') ? (data.models[value('mainBrain', 'provider')] ?? []) : [{ id: '', name: t('keepModel') }], !!value('mainBrain', 'provider')),
           field('mainEffort', 'mainBrain', 'reasoningEffort', [{ id: '', name: t('keepEffort') }, 'none', 'low', 'medium', 'high', 'xhigh']),
           field('mainTimeout', 'mainBrain', 'timeoutSec', null, false, { type: 'number', min: 10, max: 1800,
             onChange: e => change('mainBrain', 'timeoutSec', Number(e.target.value)) }),

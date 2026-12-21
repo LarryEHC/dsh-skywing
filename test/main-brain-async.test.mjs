@@ -254,6 +254,16 @@ test('desktop settings card renders real workspace and model choices, toggle, bo
   const toggle = card().children[7].children[0].children[0]; assert.equal(toggle.props.checked, true);
   toggle.props.onChange({ target: { checked: false } });
   assert.equal(state[2].mainBrain.workspaceId, 'ws'); assert.equal(state[2].mainBrain.asyncDispatch, false);
+  // Switching provider back to '' keeps mainModel as a clean dropdown without a stray custom-ID text input.
+  card().children[3].children[1].props.onChange({ target: { value: '' } });
+  const cleared = card();
+  assert.equal(cleared.children[4].children[1].type, 'select');
+  assert.equal(cleared.children[4].children[2], false);
+  // Picking a provider again auto-selects its first model from the dropdown with no stray text input.
+  cleared.children[3].children[1].props.onChange({ target: { value: 'acp' } });
+  const picked = card();
+  assert.equal(picked.children[4].children[1].props.value, 'expert');
+  assert.equal(picked.children[4].children[2], false);
   lang = 'en'; assert.deepEqual(Object.keys(dict.zh).sort(), Object.keys(dict.en).sort());
   assert.doesNotMatch(JSON.stringify([dict.en, card()]), /[\u4e00-\u9fff]/);
 });
