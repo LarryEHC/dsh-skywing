@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import test from 'node:test';
@@ -24,7 +25,8 @@ import { MimoNarrator } from '../lib/tts-mimo.js';
 const owner = { sessionId: 'test', tabId: 'tab', routeMode: 'vision_stream' };
 const frame = { image: { base64: '/9j/2Q==' }, envelope: { seq: 1 }, bounds: { x: 0, y: 0, width: 100, height: 100 } };
 const click = { type: 'click', x: 0.2, y: 0.5 };
-const home = join(process.cwd(), randomUUID()); // non-existent fixture path; no real credentials
+const home = mkdtempSync(join(tmpdir(), 'skywing-vision-stream-'));
+test.after(() => rmSync(home, { recursive: true, force: true }));
 function socket(t, orchestrator, kind = 'dashscope-qwen-omni-realtime') {
   const sent = [];
   let receive;

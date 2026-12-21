@@ -1,6 +1,7 @@
 {
   "enabled": true,
   "allowedWorkspaces": [],
+  "recorder": { "enabled": true, "dir": "" },
   "actuator": {
     "kind": "deskdive",
     "binaryPath": "C:\\Tools\\DeskDive\\deskdive.exe",

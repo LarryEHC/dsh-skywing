@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import test from 'node:test';
@@ -22,7 +23,8 @@ const modes = ['flash-borrow', 'keep-focus', 'takeover', 'focusless-only'];
 const plain = { type: 'text', text: 'hello' };
 const atomic = { ...plain, reason: 'Search field', x: 0.1, y: 0.5, submit: true };
 const bounds = { x: 100, y: 0, width: 100, height: 100 };
-const home = join(process.cwd(), randomUUID()); // Nonexistent, never consult the real profile.
+const home = mkdtempSync(join(tmpdir(), 'skywing-input-and-focus-'));
+test.after(() => rmSync(home, { recursive: true, force: true }));
 
 test('strict text schema: coordinates are paired, submit is boolean, clickFirst is internal', () => {
   for (const action of [plain, atomic, { ...plain, x: 0, y: 1, submit: false }]) {

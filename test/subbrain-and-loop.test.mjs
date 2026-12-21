@@ -1,4 +1,7 @@
 import test from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
@@ -8,6 +11,9 @@ import { parseDecision, sanitizeActions } from '../lib/subbrain-dsh.js';
 import { createWindowsUiaProvider } from '../lib/uia-windows.js';
 import { DualMonitorActuator } from '../lib/actuator-dual-monitor.js';
 import { createDesktopTools } from '../lib/tools.js';
+
+const home = mkdtempSync(join(tmpdir(), 'skywing-subbrain-and-loop-'));
+test.after(() => rmSync(home, { recursive: true, force: true }));
 
 test('MCP transport sanitizes env, correlates replies, restarts without replay and times out', async () => {
   const processes = [], methods = [];
@@ -198,7 +204,7 @@ test('Cordis registers all handlers, returns a durable observe attachment and di
     tools: { register(tool) { registry.set(tool.name, tool); return () => registry.delete(tool.name); } },
     attachments: { async saveImage({ data, mediaType }) { return { attachmentId: 'sample', bytes: data.length, mediaType, width: 100, height: 50 }; } },
   };
-  const api = apply(ctx, {}, { ...f, dshHome: 'test/no-config' });
+  const api = apply(ctx, {}, { ...f, dshHome: home });
   assert.equal(api, ctx.skywing);
   assert.deepEqual([...registry.keys()], ['desktop_task', 'desktop_observe', 'desktop_act']);
   const observe = registry.get('desktop_observe');
@@ -333,7 +339,7 @@ test('volatile rowConfig hot-switches subBrain provider/model/effort and per-cal
       return undefined;
     },
   };
-  const api = apply(ctx, rowConfig, { actuator: f.actuator, uiaProvider: f.uiaProvider, dshHome: 'test/no-config' });
+  const api = apply(ctx, rowConfig, { actuator: f.actuator, uiaProvider: f.uiaProvider, dshHome: home });
   await api.runTask({ goal: 'Step A' });
   assert.equal(requests[0].provider, 'chatgpt');
   assert.equal(requests[0].model, 'gpt-6.1-terra');

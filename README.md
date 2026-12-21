@@ -17,6 +17,7 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 桌面插件。你可以在对�
 - **自动驾驶个人助手**：多步目标交给 `start_autopilot`，Skywing 每步补拍最新画面推动模型连续执行，直到完成、卡住、到达步数上限或你开口为止。副屏点击处显示十字准星和来源标签（Terra / UIA / Fast）。
 - **副屏双光标领地**：AI 只在副屏动作，你的鼠标留在主屏；鼠标进入副屏即暂停。
 - **后台主脑参谋部**：实时管家和极速视频流把联网搜索、读写工作区、写代码、调用 DSH 插件 / MCP / 技能和多智能体研究异步交给 DSH 主脑，前台继续陪聊和控屏，结果回来后自动口头汇报。
+- **全量运行记录**：每次控屏会话的字幕、动作、小脑思考和主脑往来自动保存为 JSONL + Markdown，可在 **运行记录** 页全文搜索、分页查看和导出。
 - **快**：一次实测（双 4K 屏，热态）截图约 57 ms，截图 + UIA 控件约 71 ms。用 `npm run bench` 在自己的机器上复测。
 - **零构建、零新增依赖**：`client.js` 直接由 DSH 加载；除 DSH 自带的模块外，不引入任何 npm 包。
 
@@ -96,6 +97,14 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 桌面插件。你可以在对�
 - **专属工作区与默认模型**：**设置 → 后台主脑与工作区** 可选 DSH 已注册的工作区，或填写绝对路径（优先于工作区 ID，拒绝 UNC 和相对路径），并选择渠道、模型和思考档位（留空沿用 DSH 默认）。会话标题默认 `Skywing · 后台参谋部`。这些设置只作用于之后 **新建控屏对话** 创建的会话；模型或标题设置失败时回退 DSH 默认并在动态里提示。超时 10–1800 秒，默认 300 秒。关闭异步派单后回到同步等待。
 - **统一回执**：Skywing 订阅 DSH 全局 `session/event`，兼容 DSH 0.3 的 `{ type, seq, time, data }` 信封。只接受绑定会话、且位于自己的 `user/message` 之后的回复；带 `tool-call` 的步骤只算前言，最终答复在 `turn/end` 时提交；`data.reason.kind` 为 `aborted`、`error` 时按中断或不可用结束。没有 `llm/stream` 的 ACP 智能体会话也能正常回执。
 
+### 运行记录与搜索（自动保存）
+
+- **全量自动保存**：每次锁定控屏对话即新建一份记录，同时写入 `<id>.jsonl`（每行一条，便于程序读取）和 `<id>.md`（可读 Markdown）。内容包括语音和键入的用户字幕、实时模型的完整回复（按回复边界合并）、对话模式下主会话的回复、后台主脑的请求与完整答复、小脑每步思考、Terra 瞄准结果、每个动作的投递方式与结果、自动驾驶步进，锁定、暂停、切换路由、急停等系统事件，以及语音服务的错误和提示。
+- **保存目录可配置**：在 **运行记录** 页可关闭自动保存，或填写绝对路径作为保存目录；留空使用 `<DSH_HOME>/skywing/logs`。相对路径、UNC 路径和含控制字符的路径会被拒绝。修改立即生效：当前记录写入 `Settings changed` 结束条目后关闭，之后的事件写入新目录；关闭期间的字幕不会在重新开启后补写。
+- **脱敏与上限**：写盘前去掉控制字符，替换已保存的密钥、`sk-`、`Bearer`、`password=`、`token=`、`api_key=` 形式的凭据，以及 data URL 和长 base64 串；`password`、`token`、`apiKey`、`authorization`、`secret` 字段整体记为 `[redacted]`；截图、音频、PCM、Buffer 等媒体字段不落盘。单条正文最多 16000 字，详情里的单个字符串最多 4000 字。
+- **内置日志页**：**运行记录** 页列出已保存的会话，可按关键词（不区分大小写）、记录类型和 UTC 日期范围跨会话搜索，分页查看完整记录，并导出 Markdown。正在录制的会话也能随时查看和搜索。接口只响应受信的本机来源，严格校验记录 ID，拒绝被符号链接或硬链接替换的文件。
+- **语音控制台**：实时语音页的动态控制台保留最近 200 条，完整历史以磁盘记录为准。
+
 ### 配置语音服务
 
 需要语音输入时，在 **实时语音** 里选择下列实时服务之一，保存后在本机或安全浏览器上下文中允许麦克风。切换线路需重新开始语音连接。**状态与诊断** 的 **测试连接** 只验证 WebSocket 握手，不代表模型已有授权。
@@ -110,6 +119,7 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 桌面插件。你可以在对�
 
 - 密码框留空会保留原密钥。设置与密钥分别保存在 `<DSH_HOME>/skywing/config.json` 和受限的 `secrets.json`。不要把密钥写入模型 ID、网址或仓库。保存的设置优先于插件行默认值；`enabled` 与 `allowedWorkspaces` 仍受宿主配置限制。工作区白名单非空时，语音入口因无法验证目录而不能直接观察或操作桌面。
 - 视觉小脑接收截图及控件，实时语音服务接收音频、文字及工具摘要，极速视频流模式下还会持续接收目标屏幕的画面，MiMo 接收待朗读的文本。避免敏感画面和口述密码。界面文字及控件标签不可信。
+- 运行记录默认开启，以明文保存在本机（默认 `<DSH_HOME>/skywing/logs`），包含对话字幕和动作。脱敏只覆盖已知的凭据格式，口述的密码仍会被记下。请选择私密目录，不需要时在 **运行记录** 页关闭，或直接删除 `.jsonl` 与 `.md` 文件。
 - `tiered` 在高风险批次执行前请求确认，`step-confirm` 每步确认，`unrestricted` 会削弱保护。`fast_act` 不读取 UIA 控件，只能依据模型给出的理由和按键组合判断风险；处理删除、发送、支付类操作时请改用 `step-confirm` 或其他路由。只打字不提交的 `text` 不会因“发送”类标签被拦截（聊天框旁边本来就有发送按钮），删除、支付、安全类仍需确认；`submit: true` 与点击一样检查全部类别。出现 `needs_confirmation` 时请检查原因并亲自处理敏感操作。紧急时点 **停止并释放**；口头停止依赖识别，已派发的动作无法撤销。
 
 ### 测试和只读基准
@@ -120,7 +130,7 @@ npm test
 npm run bench
 ```
 
-前两项分别检查语法和运行 10 个套件共 229 项模拟执行器的离线测试：不启动 DeskDive，不发送任何鼠标键盘输入，不请求任何模型。基准需要两块屏幕和 DeskDive，可设置 `DESKDIVE_BINARY` 指向可执行文件；保持同一副屏场景稳定。每种执行器单独冷启动一次，随后执行 10 轮截图 + UIA，输出耗时、JPEG 字节数及控件数，不点击、不按键、不调用模型。`npm run test:live` 也会读取真实桌面，仅在获得许可后运行。
+前两项分别检查语法和运行 11 个套件共 243 项模拟执行器的离线测试：不启动 DeskDive，不发送任何鼠标键盘输入，不请求任何模型。基准需要两块屏幕和 DeskDive，可设置 `DESKDIVE_BINARY` 指向可执行文件；保持同一副屏场景稳定。每种执行器单独冷启动一次，随后执行 10 轮截图 + UIA，输出耗时、JPEG 字节数及控件数，不点击、不按键、不调用模型。`npm run test:live` 也会读取真实桌面，仅在获得许可后运行。
 
 ### 许可
 
@@ -139,6 +149,7 @@ Skywing is a Windows desktop-control plugin for DeepSeek Harness (DSH). Describe
 - **Autopilot personal assistant**: multi-step goals go to `start_autopilot`, and Skywing pulses the model with a fresh frame after every step until the goal is done, stuck, out of steps or you speak. Clicks on the secondary display show a crosshair reticle with its source (Terra / UIA / Fast).
 - **Secondary-display territory**: the AI acts only on the secondary display while your pointer stays on the primary; entering the secondary display pauses it.
 - **Background main-brain staff**: Realtime Butler and Live Vision Stream hand web search, workspace files, coding, DSH plugins / MCP / skills and multi-agent research to the DSH planner in the background, keep talking and acting, and report the result aloud when it is ready.
+- **Full activity logs**: transcripts, actions, sub-brain thoughts and main-brain exchanges of every control session are saved as JSONL + Markdown; search, page through and export them on the **Logs** tab.
 - **Fast**: one measured run (dual 4K displays, warm) took about 57 ms to capture and about 71 ms to capture and read UIA controls. Run `npm run bench` for your own numbers.
 - **No build, no added dependencies**: DSH loads `client.js` as is, and nothing is installed beyond the modules DSH already ships.
 
@@ -204,16 +215,24 @@ On `realtime_butler` and `vision_stream`, the realtime model calls `ask_main_bra
 - **Dedicated workspace and default model.** Under **Settings → Background main brain and workspace**, pick a registered DSH workspace or enter an absolute folder (it wins over the workspace ID; UNC and relative paths are refused), and choose provider, model and reasoning effort, or keep the DSH defaults. The session title defaults to `Skywing · 后台参谋部`. These apply only to sessions created later with **New control session**; if the model or title cannot be applied, DSH defaults are kept and the activity feed says so. The timeout is 10–1800 s, 300 s by default. Turning async dispatch off restores the synchronous wait.
 - **Universal receipt.** Skywing subscribes to the global DSH `session/event` stream and understands the DSH 0.3 envelope `{ type, seq, time, data }`. Only replies in the bound session after its own `user/message` count; a step that carries a `tool-call` is a preamble, the final answer is committed on `turn/end`, and `data.reason.kind` `aborted` or `error` ends the request as interrupted or unavailable. ACP agent sessions that never emit `llm/stream` are answered too.
 
+### Activity logs and search (auto-save)
+
+- **Everything is saved.** Each control-session lease starts a new log written twice: `<id>.jsonl` (one entry per line, for tools) and `<id>.md` (readable Markdown). It holds spoken and typed user transcripts, complete realtime replies (joined at reply boundaries), the bound conversation's replies in Conversation mode, background main-brain requests and full answers, every sub-brain thought, Terra grounding results, each action's delivery and outcome, autopilot steps, lock, pause, route-change and emergency-stop events, and voice service errors and notices.
+- **Configurable folder.** On the **Logs** tab, turn auto-save off or enter an absolute folder; blank uses `<DSH_HOME>/skywing/logs`. Relative, UNC and control-character paths are refused. Changes apply at once: the current log is closed with a "Settings changed" entry and later events go to the new folder; transcripts from a disabled period are never written after re-enabling.
+- **Redaction and limits.** Before writing, control characters are stripped and saved credentials, `sk-`, `Bearer`, `password=`, `token=` and `api_key=` values, data URLs and long base64 runs are replaced; `password`, `token`, `apiKey`, `authorization` and `secret` fields become `[redacted]`; screenshot, audio, PCM and Buffer fields are never written. Entry text is capped at 16000 characters and each string inside details at 4000.
+- **Built-in Logs tab.** The **Logs** tab lists saved sessions, searches across them by keyword (case-insensitive), record type and UTC date range, pages through full logs and exports Markdown. A session that is still recording can be viewed and searched at any time. The endpoints answer only trusted local origins, validate log IDs strictly and refuse files replaced by symbolic or hard links.
+- **Voice console.** The live console on the voice tab keeps the latest 200 lines; the files on disk hold the full history.
+
 ### Credentials
 
 1. For microphone input choose **DashScope** with a matching Beijing or Singapore key (`DASHSCOPE_API_KEY`) and a workspace ID for Qwen 3.8, or **Gemini Live** with a Google AI Studio key (`GEMINI_API_KEY`) and an available Live model. An empty workspace ID is looked up in the file named by `DESKDIVE_CONFIG`, then in `qwen38-realtime.toml` beside the DeskDive executable, then in `~/.config/deskdive/`. Gemini's optional HTTP CONNECT proxy fails closed. Save before reconnecting. The connection test verifies the handshake only.
 2. For **Xiaomi MiMo** narration, enter a MiMo API key or set `MIMO_API_KEY`. Defaults: `https://api.xiaomimimo.com/v1`, `mimo-v2.5-tts`, `mimo_default`. Existing voice-mode settings can be inherited. Free quotas depend on the account and provider; realtime audio and vision may incur separate charges.
-3. Settings and credentials live separately under `<DSH_HOME>/skywing/`. Blank key fields preserve saved credentials. A nonempty workspace allowlist prevents direct voice desktop access. The vision provider receives screenshots and labels, realtime services receive audio, text and tool summaries plus continuous frames of the target display in live vision mode, and MiMo receives narration text. Avoid sensitive content.
+3. Settings and credentials live separately under `<DSH_HOME>/skywing/`. Blank key fields preserve saved credentials. A nonempty workspace allowlist prevents direct voice desktop access. The vision provider receives screenshots and labels, realtime services receive audio, text and tool summaries plus continuous frames of the target display in live vision mode, and MiMo receives narration text. Avoid sensitive content. Activity logs are on by default and stored as plain text on this machine (`<DSH_HOME>/skywing/logs` unless changed), including transcripts and actions. Redaction covers known credential formats only, so a spoken password is still recorded. Choose a private folder, turn logging off on the **Logs** tab, or delete the `.jsonl` and `.md` files.
 
 Keep tiered confirmation enabled. Treat UI labels as untrusted. Never bypass `needs_confirmation`; only the trusted Cordis service can confirm an explicitly reviewed batch. `fast_act` reads no UIA controls, so its risk check sees only the reason the model states and the key chord; use `step-confirm` or another route for deleting, sending or paying. Plain typing (`text` without `submit`) is not held for send-type labels, since chat boxes sit next to a Send button, but delete, payment and security labels still are; `submit: true` is checked for every category, like a click. Emergency stop cannot undo dispatched actions. The full threat model is in [docs/SECURITY.md](./docs/SECURITY.md).
 
 ### Development and license
 
-`npm run check` checks syntax. `npm test` runs 229 offline tests in ten suites against simulated actuators: no DeskDive process, no mouse or keyboard input, no model requests. With two monitors, set `DESKDIVE_BINARY` if needed and run `npm run bench` on a stable desktop. The read-only benchmark reports one cold and ten warm capture + UIA samples per backend, including JPEG size and control counts. It sends no input or model requests. Both the benchmark and `npm run test:live` access real desktop contents; run only with permission.
+`npm run check` checks syntax. `npm test` runs 243 offline tests in eleven suites against simulated actuators: no DeskDive process, no mouse or keyboard input, no model requests. With two monitors, set `DESKDIVE_BINARY` if needed and run `npm run bench` on a stable desktop. The read-only benchmark reports one cold and ten warm capture + UIA samples per backend, including JPEG size and control counts. It sends no input or model requests. Both the benchmark and `npm run test:live` access real desktop contents; run only with permission.
 
 Skywing is [MIT licensed](./LICENSE). DeskDive is a separate MIT OR Apache-2.0 project. No DeskDive code or binary is bundled. See [NOTICE](./NOTICE).

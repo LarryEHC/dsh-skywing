@@ -4,6 +4,10 @@ window.__ModuleLoader__.load({
     const { createElement: h, useEffect, useState, useRef } = require('react');
     const NS = 'dsh-skywing', API = '/skywing/api/';
     const zh = {
+      logs: '运行记录', logSave: '自动保存全部记录', logDir: '自动保存目录', logHint: '留空使用默认目录。对话和动作将以明文保存为 JSONL 和 Markdown，请选择私密目录。',
+      logKeyword: '关键词', logFilter: '记录类型', logFrom: '开始日期 (UTC)', logTo: '结束日期 (UTC)', logSearch: '搜索', logClear: '清空',
+      logAll: '全部', logTranscript: '对话字幕', logAction: '控屏与瞄准', logThought: '小脑思考', logAutopilot: '自动驾驶', logMain: '后台主脑', logSystem: '系统',
+      logSessions: '已保存的会话', logMatches: '匹配记录', logCount: '条记录', logExport: '导出 Markdown', logBack: '返回列表', logMore: '加载更多', logNone: '没有符合条件的记录',
       nav: 'Skywing 控屏与语音', tagline: 'DSH 主脑规划 · 视觉小脑定位 · 原生执行器落地，可用实时语音指挥，也可只占用副屏。',
       desktop: '桌面与双屏', voice: '实时语音', status: '状态与诊断',
       locked: '已锁定', unlocked: '未锁定', newSession: '新建控屏对话', stopRelease: '停止并释放', backToSession: '回到控屏对话',
@@ -59,6 +63,10 @@ window.__ModuleLoader__.load({
       errDispatch: '未能发送到控屏对话', errDispatchSession: '未能发送到控屏对话，请检查会话。', errVoice: '语音服务连接异常，请检查网络、代理或凭据。', reconnecting: '正在重连 Skywing…',
     };
     const en = {
+      logs: 'Logs', logSave: 'Automatically save all activity', logDir: 'Save directory', logHint: 'Leave blank for the default folder. Choose a private location: transcripts and actions are saved as plain text in JSONL and Markdown.',
+      logKeyword: 'Keyword', logFilter: 'Record type', logFrom: 'From (UTC)', logTo: 'To (UTC)', logSearch: 'Search', logClear: 'Clear',
+      logAll: 'All', logTranscript: 'Transcripts', logAction: 'Actions & targeting', logThought: 'Sub-brain thoughts', logAutopilot: 'Autopilot', logMain: 'Main brain', logSystem: 'System',
+      logSessions: 'Saved sessions', logMatches: 'Matching records', logCount: 'entries', logExport: 'Export Markdown', logBack: 'Back to list', logMore: 'Load more', logNone: 'No records found',
       nav: 'Skywing Control', tagline: 'DSH plans, a vision sub-brain grounds, a native actuator acts. Drive it by voice, or confine it to a secondary display.',
       desktop: 'Desktop & displays', voice: 'Realtime voice', status: 'Status & diagnostics',
       locked: 'Locked', unlocked: 'Not locked', newSession: 'New control session', stopRelease: 'Stop and release', backToSession: 'Back to control session',
@@ -170,6 +178,9 @@ window.__ModuleLoader__.load({
       .sky button.danger:hover:not(:disabled) { background:var(--sky-danger); border-color:transparent; color:#fff }
       .sky button.hot { background:var(--sky-danger); border-color:transparent; color:#fff }
 
+      .sky .history { min-width:0; max-height:480px; overflow:auto; display:grid; gap:8px; align-content:start }
+      .sky .history > :is(button,div) { width:100%; min-width:0; display:grid; height:auto; padding:10px; gap:5px; text-align:left; justify-items:start; white-space:pre-wrap; overflow-wrap:anywhere; border-bottom:1px solid var(--sky-line) }
+      .sky .history pre { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--sky-fg2) }
       .sky .tabs { display:inline-flex; gap:2px; padding:3px; border:1px solid var(--sky-line); border-radius:10px; background:var(--sky-card); justify-self:start; max-width:100%; overflow:auto }
       .sky .tabs button { border:0; background:transparent; color:var(--sky-fg2); height:28px; border-radius:7px; padding:0 14px }
       .sky .tabs button.active { background:var(--sky-hover); color:var(--sky-fg); box-shadow:inset 0 0 0 1px var(--sky-line2) }
@@ -559,7 +570,7 @@ window.__ModuleLoader__.load({
         }
         if (e.text) {
           if (e.role === 'assistant' && snapshot.lock.routeMode === 'conversation' && snapshot.lock.speechOutputMode !== 'realtime') return;
-          const entries = snapshot.entries.slice(-29), last = entries.at(-1);
+          const entries = snapshot.entries.slice(-199), last = entries.at(-1);
           if (last?.role === 'assistant' && e.role === 'assistant') entries[entries.length - 1] = { ...e, text: (last.text + e.text).slice(-2000) };
           else if (last?.role === 'user' && last.final === false && e.role === 'user') entries[entries.length - 1] = e;
           else entries.push(e);
@@ -626,6 +637,69 @@ window.__ModuleLoader__.load({
       const [value, set] = useState(skywingTabRuntime.read);
       useEffect(() => skywingTabRuntime.subscribe(set), []);
       return value;
+    }
+    const logTypes = { '': 'logAll', transcript: 'logTranscript', action: 'logAction', thought: 'logThought',
+      autopilot: 'logAutopilot', main_brain: 'logMain', system: 'logSystem' };
+    function History({ t }) {
+      const [filter, setFilter] = useState({}), [results, setResults] = useState(), [session, setSession] = useState();
+      const [notice, setNotice] = useState('');
+      const request = useRef(0);
+      async function fetchLog(path, accept) {
+        const turn = ++request.current;
+        setNotice(t('loading'));
+        try {
+          const result = await api(path);
+          if (turn !== request.current) return;
+          accept(result);
+          setNotice('');
+        } catch (e) { if (turn === request.current) setNotice(reason(e, t('error'))); }
+      }
+      // Drop blank filters so the server lists sessions instead of searching for whitespace.
+      const clean = query => Object.fromEntries(Object.entries(query || {}).map(([key, value]) => [key, String(value ?? '').trim()]).filter(([, value]) => value));
+      const search = (query, limit = 100) => fetchLog('logs?' + new URLSearchParams({ ...clean(query), limit }), data => {
+        setResults({ ...data, query }); setSession(undefined);
+      });
+      useEffect(() => { search({}); return () => { request.current++; }; }, []);
+      const open = (id, offset = 0) => fetchLog('logs/read?' + new URLSearchParams({ id, offset }), data => {
+        // Functional update: a page extends the session shown now, never a stale render's copy, and a
+        // late page for a session the user already left is dropped instead of replacing the view.
+        setSession(prev => !offset ? data : prev?.id === data.id ? { ...data, entries: [...prev.entries, ...data.entries] } : prev);
+      });
+      const download = () => fetchLog('logs/read?' + new URLSearchParams({ id: session.id, format: 'md' }), data => {
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([data.markdown], { type: 'text/markdown;charset=utf-8' }));
+        link.download = data.id + '.md';
+        try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
+      });
+      const control = key => ({ value: filter[key] || '', onChange: e => setFilter({ ...filter, [key]: e.target.value }) });
+      const field = (key, label, type) => h('label', null, t(label), h('input', { type, ...control(key) }));
+      const button = (key, onClick) => h('button', { type: 'button', onClick }, t(key));
+      const rows = results?.matches || results?.sessions || [];
+      const renderEntry = (entry, match) => h(match ? 'button' : 'div', match
+        ? { key: match.logId + ':' + entry.seq, type: 'button', onClick: () => open(match.logId) } : { key: entry.seq },
+        h('small', null, entry.at, match && ' · ' + (match.sessionTitle || match.sessionId)),
+        h('span', { className: 'badge' }, t(logTypes[entry.kind] || 'logSystem')),
+        h('strong', null, entry.role ? t(entry.role) : entry.title), entry.text,
+        entry.detail && h('pre', null, JSON.stringify(entry.detail, null, 2)));
+      return h('article', { className: 'card' },
+        h('form', { className: 'fields', onSubmit: e => { e.preventDefault(); search(filter); } },
+          field('q', 'logKeyword', 'search'),
+          h('label', null, t('logFilter'), h('select', control('kind'), ...Object.entries(logTypes).map(([value, key]) => h('option', { key, value }, t(key))))),
+          field('from', 'logFrom', 'date'), field('to', 'logTo', 'date'),
+          h('div', { className: 'row' }, h('button', { type: 'submit', className: 'primary' }, t('logSearch')),
+            button('logClear', () => { setFilter({}); search({}); }))),
+        notice && h('p', { role: 'status' }, notice),
+        session ? h('div', { className: 'card' },
+          h('h3', null, session.meta.sessionTitle || session.meta.sessionId),
+          h('div', { className: 'row' }, button('logBack', () => { request.current++; setNotice(''); setSession(undefined); }), button('logExport', download)),
+          h('div', { className: 'history', key: session.id }, session.entries.map(entry => renderEntry(entry))),
+          session.total > session.entries.length && button('logMore', () => open(session.id, session.entries.length)))
+          : results && h('div', { className: 'card' },
+            h('h3', null, t(results.matches ? 'logMatches' : 'logSessions'), ' · ', results.total),
+            h('div', { className: 'history' }, rows.length ? rows.map(row => row.entry ? renderEntry(row.entry, row)
+              : h('button', { key: row.id, type: 'button', onClick: () => open(row.id) }, h('strong', null, row.sessionTitle || row.sessionId),
+                h('small', null, row.startedAt, ' · ', row.count, ' ', t('logCount')))) : t('logNone')),
+            results.total > rows.length && button('logMore', () => search(results.query, rows.length + 100))));
     }
     // Shared by the settings section, the plugin card and the standalone sidebar page.
     function Panel({ t, standalone = false }) {
@@ -709,7 +783,7 @@ window.__ModuleLoader__.load({
           lock.locked ? button(t('backToSession'), () => skywingTabRuntime.open(lock.sessionId))
             : button(t('newSession'), () => skywingTabRuntime.start(), 'primary', dirty),
           button(t('stopRelease'), skywingTabRuntime.emergency, 'danger'))),
-        h('nav', { className: 'tabs', role: 'tablist' }, ...['desktop', 'voice', 'status'].map(id =>
+        h('nav', { className: 'tabs', role: 'tablist' }, ...['desktop', 'voice', ...(data.config.recorder ? ['logs'] : []), 'status'].map(id =>
           h('button', { key: id, type: 'button', role: 'tab', 'aria-selected': tab === id, className: tab === id ? 'active' : '', onClick: () => setTab(id) }, t(id)))),
         (error || notice) && h('p', { className: 'notice', role: 'status' }, error || notice),
         h('details', { className: 'card' }, h('summary', null, t('help')), h('ol', null, ...[1, 2, 3, 4].map(n => h('li', { key: n }, t('help' + n))))),
@@ -762,7 +836,10 @@ window.__ModuleLoader__.load({
           h('ol', null,
             h('li', null, h('a', { href: 'https://platform.xiaomimimo.com', target: '_blank', rel: 'noreferrer' }, t('mimoPlatform')), ' · ', t('mimoStep1')),
             h('li', null, t('mimoStep2')), h('li', null, t('mimoStep3')))),
+        tab === 'logs' && h('article', { className: 'fields' }, head('logs', 'logHint'),
+          toggle('logSave', 'recorder', 'enabled'), field('logDir', 'recorder', 'dir', null, false, { placeholder: data.recorderDir })),
         tab !== 'status' && controls,
+        tab === 'logs' && h(History, { t, key: data.recorderDir }),
         tab === 'voice' && h('small', null, t('privacy')),
         tab === 'voice' && lock.locked && h(Dock, {}),
         tab === 'voice' && h('article', { className: 'card' }, head('consoleTitle', 'consoleDesc'),

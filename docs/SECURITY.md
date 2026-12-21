@@ -13,7 +13,7 @@ screens. This page states what it defends against, how, and what it does not att
 | The bound DSH session's provider (on `ask_main_brain`) | The delegated request, queued into that session like a typed prompt; anything the session then reads or searches follows DSH's own policy |
 
 Nothing else is transmitted. No telemetry, no update check. Text-only use contacts the vision
-provider alone.
+provider alone. Activity logs (below) stay on this machine.
 
 ## Defences
 
@@ -102,6 +102,23 @@ the task and discards a late answer.
 (`C:\…` or `/…`); UNC paths, relative paths and control characters are refused. Provider,
 model and title are short plain strings. They apply only to sessions Skywing creates.
 
+**Activity logs are private and bounded.** Logs are written only under `recorder.dir` (an
+absolute local path validated like `mainBrain.cwd`) or `<DSH_HOME>/skywing/logs`, in a folder
+created with mode `0700` and files created exclusively with mode `0600` (on Windows these
+modes are advisory and the folder inherits its parent's ACL, so pick a private parent); the open descriptors
+are reused for appends, so a path swapped mid-session is never followed, and a half-created
+pair is removed. Before any write, control characters are stripped and saved credentials, the
+voice session's key, `sk-` / `Bearer` / `password=` / `token=` / `api_key=` values, data URLs
+and base64 runs of 256+ characters are replaced; `password`, `token`, `apiKey`,
+`authorization` and `secret` fields are redacted whole, and audio, image, screenshot, PCM and
+buffer fields are dropped. Entry text is capped at 16000 characters and detail strings at
+4000, so a runaway tool output cannot fill the disk one line at a time. The read endpoints
+sit behind the same local-origin check as the rest of the API, accept only IDs matching
+`[A-Za-z0-9_-]{1,120}`, refuse anything that is not a regular, singly linked file, and verify
+the opened descriptor matches the checked path. Logging failures never interrupt voice or
+desktop work; with logging off nothing is written, and transcripts from that period are not
+written later.
+
 **Local API.** `/skywing/api/*` accepts only loopback or the host's own origin, rejects
 cross-site requests, and defers to the DSH connection policy when present. Settings are
 validated field by field against an allowlist. Only a fixed set of validation messages ever
@@ -155,6 +172,11 @@ global proxy agent.
 - **Dispatch is not delivery.** A posted message that an application ignores looks the same
   as one it handled. Observe again before retrying.
 - **Stop cannot undo.** Input already dispatched has happened.
+- **Activity logs are plain text.** Redaction catches known credential formats only: a
+  password you speak or type, personal data on screen that ends up in a window title, or a
+  secret in an unusual format is written as is. Logs are on by default; choose a private
+  folder, turn them off on the **Logs** tab, or delete the `.jsonl` and `.md` files. Anyone
+  who can read that folder can read your sessions.
 - **Screenshots contain whatever is on the display.** Close or move anything you would not
   send to your vision provider.
 

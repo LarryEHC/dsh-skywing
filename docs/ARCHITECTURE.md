@@ -37,6 +37,7 @@ way in rather than a fourth layer. Nothing below is a build artifact: the host l
 | UIA provider | `lib/uia-windows.js` | Numbered controls for the captured window | Input |
 | Voice | `lib/voice-dashscope.js`, `lib/voice-gemini-live.js` | Audio transport, transcripts, tool calls | Guess coordinates |
 | Vision stream | `lib/vision-stream.js` | Pacing live frames from the actuator to the voice socket | Input, or deciding anything |
+| Recorder | `lib/recorder.js` | Redacted JSONL + Markdown activity logs, listing, search | Input, or gating any other layer |
 
 The shapes that cross these boundaries are listed in `lib/contracts.js`.
 
@@ -289,6 +290,46 @@ first registered workspace. It then applies `provider` / `model` / `reasoningEff
 default and posts a notice. Existing sessions are never changed. The timeout is
 `mainBrain.timeoutSec` (10–1800 s, default 300).
 
+## Activity recorder
+
+`lib/recorder.js` (`SessionRecorder`) keeps a full, private history of each control session.
+`lib/web-api.js` owns one instance and a single `trace(entry)` funnel; every source feeds it:
+
+| Source | Entries (`kind`) |
+| --- | --- |
+| Voice subscription (only while the lease is held) | final user transcripts and complete assistant replies (`transcript`), autopilot (`autopilot`), background lifecycle (`main_brain`), `notice` / `error` / `state` / `barge_in` and voice error, notice and failed-stop action lines (`system`) |
+| Main-brain bridge (`createMainBrain`) | one request and one result with the full reply (`main_brain`), for async and sync dispatch alike |
+| Orchestrator `onTrace` | observations, sub-brain thoughts (`thought`), Terra grounding, each action's delivery and outcome, task results (`action`) |
+| Voice adapter `setRecorderTrace` | spoken stop commands and tool receipts that never reach the transcript stream |
+| `lib/index.js` main-session tap | the bound conversation's reply in Conversation mode |
+| Lock subscription, routes | lock acquired, paused, resumed, mode changed, emergency stop, typed commands |
+
+A lease opens a log; release, dispose, a new session ID, disabling the recorder or changing
+its folder close it with a final `Session ended` entry. Assistant deltas are buffered and
+flushed once per reply at `response_done`, barge-in, voice idle or error, pause, mode change,
+voice stop and dispose, while the voice session's own key redactor is still available.
+Without a lease or an explicit owner, `trace` only continues an open log and never starts
+an orphan one.
+
+Each log is a pair created exclusively (`ax`, mode `0600`; Windows applies the parent's ACL) in a `0700` folder: `<id>.jsonl`
+starts with a `meta` line, then one `{ seq, at, kind, role, title, text, detail }` row per
+entry; `<id>.md` holds the same rows as Markdown. Descriptors stay open for appends, so the
+path cannot be swapped mid-session; if the second file cannot be created, both are closed and
+removed. Every string is scrubbed (control characters, saved secrets, the voice session's
+key, credential patterns, data URLs and long base64), private fields become `[redacted]`,
+media fields and buffers are dropped, text is capped at 16000 characters and detail strings
+at 4000. A write failure releases the log and the next event retries; recording never throws
+into voice or desktop work.
+
+The folder is `recorder.dir` (absolute, validated like workspace paths) or
+`<DSH_HOME>/skywing/logs`. `GET /skywing/api/logs` lists sessions, or searches across them
+when any trimmed `q` / `kind` / `sessionId` / `from` / `to` is present (newest first, ties
+broken by log ID and `seq`); `GET /skywing/api/logs/read` pages one log or returns its
+Markdown, regenerated from the JSONL if the `.md` file is missing. Reads re-check that the
+file is a regular, singly linked file and that the opened descriptor matches it, and work
+while the session is still recording. The **Logs** tab in `client.js` drives both endpoints;
+the live voice console keeps the latest 200 lines.
+
 ## Host and browser
 
 `lib/web-api.js` serves `/skywing/api/*` from the DSH web server: settings, status, the
@@ -313,4 +354,5 @@ Settings resolve in this order, later wins: built-in defaults, the plugin row in
 `<DSH_HOME>/skywing/config.json`. `enabled` and `allowedWorkspaces` always follow the plugin
 row. Credentials live apart in `<DSH_HOME>/skywing/secrets.json` and are never returned by
 the API. Saved settings apply at the next observation or voice connection; nothing needs a
-restart.
+restart. `recorder.enabled` and `recorder.dir` apply immediately (flat `recorderEnabled` /
+`recorderDir` plugin-row fields are accepted too).
