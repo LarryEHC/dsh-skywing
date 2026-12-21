@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to `dsh-skywing` will be documented in this file.
+
+## [0.1.0] - 2026-12-21
+
+Initial open-source, maintainable release (MIT).
+
+### Best Current Positioning
+- **Real-time Voice Front-End for DeepSeek Harness (DSH)**: `conversation` (Conversation + Control) with DashScope `gummy-realtime-v1` streaming ASR + DSH main brain + optional free Xiaomi MiMo TTS / mute + push-to-talk (`left Ctrl` / `Esc`) + full redacted JSONL/Markdown activity logs; plus `realtime_butler` with asynchronous background main-brain dispatch.
+- **Experimental Desktop Control**: Trinity 3-layer split (DSH Planner / Vision Sub-Brain + UIA / Actuator) with DeskDive MCP and an experimental built-in Windows PowerShell 5.1 + C# secondary-display worker.
+
+### Included Features
+- **Five voice routes**: `conversation`, `realtime_butler`, `vision_stream`, `direct_subbrain`, `escort_only`; DashScope Qwen Omni Realtime and Gemini Live over zero-dependency RFC 6455 WebSocket + HTTP CONNECT proxy.
+- **Xiaomi MiMo narration**: free TTS mouth with per-sentence playback and instant barge-in cancellation.
+- **Background main-brain staff**: async dispatch (`ask_main_brain`) with quiet-boundary result injection and dedicated workspace/model settings.
+- **Full activity logs & search**: automatic redacted JSONL + Markdown recording with configurable directory, in-app Logs search/paging, and Markdown export.
+- **Experimental dual-monitor actuator**: four control modes (`flash-borrow`, `keep-focus`, `takeover`, `focusless-only`), physical cursor priority guard, atomic click+type+submit, batch focus hold, Win11 Notepad/WinUI detection, owned-popup keyboard tolerance, explicit scroll-notch sign, and dynamic truthful voice identity.
+- **Verification**: 11 offline test suites (**254 / 254 passing**), zero build step, zero runtime npm dependencies, plus [docs/BENCHMARK-20.md](./docs/BENCHMARK-20.md) for structured real-desktop regression scoring.
+
+### Known Issues & Honest Limitations
+- **Secondary-display territory is experimental and still has significant issues**: Windows foreground locks, mixed-DPI jitter, popup/IME races, and occasional `Cursor unavailable` blocks still cause friction compared to single-screen native tools.
+- **Vision sub-brain limitations**: stateless 2-frame history (no multi-turn reflection), 720p downscaling from 4K, UIA `som_id` centers hitting item cards rather than small `+` buttons, occasional duplicate clicks on slow UI transitions, and batch coordinate drift on dynamic pages.
+- **`conversation` free-talk early submit**: DashScope `gummy-realtime-v1` may emit `completed` on ~0.8–1.2 s pauses before `silenceMs` (e.g. `2500ms`) expires; use **Push-to-talk (left Ctrl)** or disable **Auto send** until client-side silence stitching lands in `v0.1.x`.
+- **Runtime & safety**: built-in worker compiles C# via PowerShell 5.1 `Add-Type` at startup; safety checks are regex-based; tested mainly on Windows 11 dual-4K @ 175% with no OSWorld/WindowsAgentArena score yet.

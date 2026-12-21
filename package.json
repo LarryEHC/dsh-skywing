@@ -1,11 +1,32 @@
 {
   "name": "dsh-skywing",
   "version": "0.1.0",
-  "private": true,
-  "description": "Trinity decoupled fast desktop-control plugin for DeepSeek Harness (DSH): DSH Planner + Grounded Sub-Brain (GPT-6.1-Terra / GUI-Plus + Windows UIA SoM) + DeskDive Actuator + DashScope / Gemini Live voice control.",
+  "description": "Real-time voice front-end and experimental desktop-control plugin for DeepSeek Harness (DSH): streaming DashScope / Gemini Live ASR, main-brain staff, Xiaomi MiMo narration, full activity logs, and experimental DeskDive / dual-monitor desktop control.",
+  "author": "LarryEHC (东亚重工)",
+  "license": "MIT",
+  "homepage": "https://github.com/LarryEHC/dsh-skywing#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LarryEHC/dsh-skywing.git"
+  },
+  "bugs": {
+    "url": "https://github.com/LarryEHC/dsh-skywing/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "voice",
+    "asr",
+    "realtime",
+    "qwen",
+    "gemini-live",
+    "mimo",
+    "desktop-control",
+    "windows"
+  ],
   "type": "module",
   "main": "./lib/index.js",
-  "license": "MIT",
   "exports": {
     ".": {
       "default": "./lib/index.js"
@@ -24,6 +45,7 @@
     "docs/*.md",
     "docs/assets/*",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "NOTICE"
   ],
