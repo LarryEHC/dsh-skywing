@@ -90,7 +90,7 @@ audio, interruptions and tool calls. The five routes differ only in who answers 
 | Route | Listens | Answers | Acts |
 | --- | --- | --- | --- |
 | `realtime_butler` | realtime model | realtime model, may ask the planner | sub-brain |
-| `vision_stream` | realtime model, which also sees live frames | realtime model, may ask the planner | realtime model through `fast_act`, or the sub-brain |
+| `vision_stream` | realtime model, which also sees live frames | realtime model, may ask the planner | realtime model through `fast_act` (Terra grounds clicks and drags), optionally as a continuous autopilot run, or the sub-brain |
 | `conversation` | realtime model (transcription) | planner, optionally read by MiMo | planner's tools |
 | `direct_subbrain` | realtime model | realtime model | sub-brain |
 | `escort_only` | nothing | planner, optionally read by MiMo | planner's tools |
@@ -105,9 +105,10 @@ In `vision_stream` the realtime model sees the screen itself, so a simple intera
 longer waits for a sub-brain round trip.
 
 ```
- actuator ──frame──▶ VisionStreamPump ──JPEG──▶ realtime model
-                                                     │ fast_act
- actuator ◀──one action── orchestrator.actFast ◀─────┘
+ actuator ──frame──▶ VisionStreamPump ──JPEG──▶ realtime model ◀── [自动驾驶] pulse (autopilot)
+                                                     │ fast_act (target in reason, x/y optional)
+                                                     ▼
+ actuator ◀──one action── orchestrator.actFast ──click/drag──▶ subBrain.groundPoint (Terra, one frame)
 ```
 
 **`VisionStreamPump`** (`lib/vision-stream.js`) runs one capture at a time at 0.5, 1 or 2 FPS
@@ -130,12 +131,62 @@ recoverable. Gemini Live takes frames as `realtimeInput.video` and needs no prim
 
 **`fast_act`** is the route's own tool: one action per call, with normalized coordinates.
 `orchestrator.actFast` validates it with the same schema as a sub-brain batch, then runs a
-single step with no sub-brain and no UIA. It reuses the pump's latest frame when that frame
+single step with no multi-step sub-brain loop and no UIA. It reuses the pump's latest frame when that frame
 is under three seconds old and belongs to the same owner, monitor and actuator; otherwise it
 captures one. A command that arrives during a frame capture waits for it instead of
 reporting busy. The safety preflight, the envelope check, the session lock and the territory
 guards are the ones every other action passes through. The route keeps `run_desktop_task`,
 `stop_desktop_task` and `ask_main_brain` for anything that needs more than one action.
+
+**Terra grounding.** With `visionTargeting: "terra"` (the default) a `click` or `drag` whose
+`reason` names a target is a targeting request, not yet an executable action:
+`fastActions()` validates any supplied hints but leaves absent coordinates absent. Before
+dispatch, `actFast` calls `subBrain.groundPoint()` with that one frame, the hint and the UIA
+controls already on the frame. The call uses the sub-brain's live provider and model with
+`reasoningEffort: "none"` and `maxTokens: 256`, and the reply must be one JSON object
+(`{"found":true,"x","y"}`, `{"found":true,"from","to"}` or `{"found":false,"reason"}`). Like
+`parseDecision()`, the parser takes the text from the first `{` to the last `}`, so a Markdown
+fence or brief prose is tolerated, but truncated, ambiguous or extra-field output is never
+repaired and counts as not found. The grounded point then passes the normal schema and
+safety preflight, and the actuator state is re-read: a scene change while the model was
+thinking returns `interrupted` instead of moving the point onto a new picture. The voice
+adapter reads `visionTargeting` from the live session lock on every call, so
+`/lock/options` switches between Terra and `direct` on the next `fast_act` without touching
+the socket. Direct mode, `move`, `scroll`, `key`, `text` and clicks without a named target
+keep their own coordinates.
+
+**Autopilot loop.** `start_autopilot(goal, max_steps?)` (offered only on this route and only
+when the orchestrator can act) turns the turn-based model into a continuous assistant. The
+adapter keeps one run: `step`, `actions`, `maxSteps` (clamped to `voice.autopilotMaxSteps`,
+1–100) and a miss counter. When the adapter is quiet (no user speech, open response, tool,
+batch, pending update or queued call) after a completed response or a `fast_act` batch,
+`#continue` schedules one pulse after `autopilotIntervalMs` (150–2000 ms). The pulse asks the
+web API for a fresh frame (`VisionStreamPump.captureNow`), then injects an
+`[自动驾驶 第 n/N 步]` text turn; the model answers with `fast_act` or `finish_autopilot`.
+`max_steps: N` pulses steps 1..N: the run ends when `actions` reaches N or the step counter
+passes N, with one notice. Programmatic turns go through `#speakInternal`, never the public
+`speak()`, and `#announce` frees the update slot again if the send fails, so a dead socket
+cannot wedge background results.
+
+Every stop path (user speech, a typed command, stop command or tool, the dock's stop button,
+pause, release, route change, emergency stop, cursor entry, a stopped or stale feed,
+`needs_confirmation`, three misses, socket error, voice stop and disposal) clears the timer,
+bumps the stop epoch and sets `awaitUser`. Calls captured before the stop carry the old epoch;
+calls captured while `awaitUser` is set, or streamed by the response that was open when the
+run stopped, carry a fence. Both are answered `interrupted`. `awaitUser` clears only on a new
+user turn: `input_audio_buffer.speech_stopped` or `.committed` (server VAD can emit the
+reply's tool call before gummy transcription arrives), a manual commit, a non-stop final
+transcript, or a typed `/voice/text` command, which also stops a running run. Gemini Live
+has no VAD commit events, so its adapter closes a pending input transcript before emitting
+any tool call.
+
+**Click reticle.** `actFast` passes `sourceLabel` (`Terra` when grounded, `Fast` otherwise)
+to the native actuator, which replaces it with `UIA` when UIA delivered the click. The overlay
+draws a pulsing crosshair for clicks and drags labelled `Skywing · <source> · <action>`; only
+those three sources reach the badge, and virtual `move` and `semantic` cursors carry the plain
+`Skywing · move` label. Each label is measured and painted with its own disposable
+`StringFormat.GenericTypographic` copy, and offscreen previews leave the GDI handle count
+unchanged.
 
 **Held keys.** A `key` action may carry `hold_ms` (0–5000). Only the native worker in flash
 borrow mode implements it: window messages cannot hold a key, so that path is skipped, and

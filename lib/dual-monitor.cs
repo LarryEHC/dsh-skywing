@@ -452,6 +452,7 @@ public static class SkywingNative
     Rectangle territory;
     bool guard;
     float scale = 1f;
+    int pulse;
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer
     {
       Interval = 80
@@ -493,22 +494,25 @@ public static class SkywingNative
           Hide();
           timer.Stop();
         }
+        else if (pulse > 0) { pulse--; Invalidate(); }
       };
     }
 
-    public void Draw(Point p, string text, Rectangle area, bool check)
+    public void Draw(Point p, string text, Rectangle area, bool check, string sourceLabel)
     {
       territory = area;
       guard = check;
-      label = CursorLabel(text);
-      Location = p;
+      label = CursorLabel(text, sourceLabel);
+      pulse = IsTarget(label) ? 5 : 0;
       // Size the artwork for the monitor it lands on: a 96-DPI badge is a speck on a 4K panel.
       scale = DpiScale(p);
       Size = CursorSize(label, font, scale);
+      int offset = (int)Math.Round(Hotspot * scale);
+      Location = new Point(p.X - offset, p.Y - offset);
       // Form.Region does not dispose the region it replaces; leaking one GDI
       // region per action eventually exhausts the per-process GDI quota.
       var previous = Region;
-      Region = new Region(Rectangle.Intersect(new Rectangle(Point.Empty, Size), new Rectangle(0, 0, area.Right - p.X, area.Bottom - p.Y)));
+      Region = new Region(Rectangle.Intersect(new Rectangle(Point.Empty, Size), new Rectangle(area.Left - Left, area.Top - Top, area.Width, area.Height)));
       if (previous != null)
         previous.Dispose();
       if (!SetWindowDisplayAffinity(Handle, 0x11))
@@ -520,7 +524,7 @@ public static class SkywingNative
 
     protected override void OnPaint(PaintEventArgs e)
     {
-      PaintCursor(e.Graphics, label, font, scale);
+      PaintCursor(e.Graphics, label, font, scale, pulse);
     }
 
     readonly Font font = CursorFont();
@@ -552,11 +556,22 @@ public static class SkywingNative
     new PointF(12.2f, 18.2f),
     new PointF(19.4f, 18.2f)
   };
-  const float PillX = 23f, PillY = 17f, PillHeight = 22f, TextX = 19f, TextPad = 11f;
+  const float Hotspot = 13f, PillX = 33f, PillY = 17f, PillHeight = 22f, TextX = 19f, TextPad = 11f;
 
-  static string CursorLabel(string text)
+  static bool IsTarget(string label)
   {
-    return "Skywing \u00b7 " + text;
+    return label.EndsWith("click", StringComparison.Ordinal) || label.EndsWith("drag", StringComparison.Ordinal);
+  }
+
+  // Virtual move/semantic cursors and actions without a known source carry no badge source.
+  static string CursorLabel(string text, string sourceLabel)
+  {
+    return String.IsNullOrEmpty(sourceLabel) ? "Skywing \u00b7 " + text : "Skywing \u00b7 " + sourceLabel + " \u00b7 " + text;
+  }
+
+  static string BadgeSource(string sourceLabel)
+  {
+    return sourceLabel == "Terra" || sourceLabel == "UIA" || sourceLabel == "Fast" ? sourceLabel : "";
   }
 
   static Font CursorFont()
@@ -585,7 +600,8 @@ public static class SkywingNative
   static float LabelWidth(Graphics g, string label, Font font)
   {
     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-    return g.MeasureString(label, font, PointF.Empty, StringFormat.GenericTypographic).Width;
+    using (var format = StringFormat.GenericTypographic)
+      return g.MeasureString(label, font, PointF.Empty, format).Width;
   }
 
   static Size CursorSize(string label, Font font, float scale)
@@ -597,7 +613,7 @@ public static class SkywingNative
 
   // Pointer: dark outline, white rim, teal fill, so it reads on dark and light wallpapers alike.
   // Badge: slate pill, teal hairline, mint status dot, white label on an opaque ground.
-  static void PaintCursor(Graphics g, string label, Font font, float scale)
+  static void PaintCursor(Graphics g, string label, Font font, float scale, int pulse = 0)
   {
     g.SmoothingMode = SmoothingMode.AntiAlias;
     g.PixelOffsetMode = PixelOffsetMode.HighQuality;
@@ -618,18 +634,39 @@ public static class SkywingNative
       g.FillPath(slate, pill);
       g.DrawPath(edge, pill);
       g.FillEllipse(mint, PillX + 8f, PillY + PillHeight / 2f - 3f, 6f, 6f);
-      g.DrawString(label, font, Brushes.White, PillX + TextX, PillY + (PillHeight - font.GetHeight(g)) / 2f, StringFormat.GenericTypographic);
+      using (var format = StringFormat.GenericTypographic)
+        g.DrawString(label, font, Brushes.White, PillX + TextX, PillY + (PillHeight - font.GetHeight(g)) / 2f, format);
+      // Match Draw's rounded device-pixel offset even at fractional DPI.
+      float center = (float)Math.Round(Hotspot * scale) / scale;
+      g.TranslateTransform(center - 3f, center - 3f);
       g.DrawPolygon(ink, Arrow);
       g.DrawPolygon(rim, Arrow);
       g.FillPolygon(teal, Arrow);
+      if (IsTarget(label))
+      {
+        g.TranslateTransform(3f, 3f);
+        float radius = 11f - pulse * 0.6f;
+        using (var outline = new Pen(Ink, 2.8f))
+        using (var line = new Pen(Mint, 1.2f))
+        {
+          foreach (Pen pen in new Pen[] { outline, line })
+          {
+            g.DrawEllipse(pen, -radius, -radius, radius * 2, radius * 2);
+            g.DrawEllipse(pen, -5f, -5f, 10f, 10f);
+            g.DrawLine(pen, -12f, 0, 12f, 0);
+            g.DrawLine(pen, 0, -12f, 0, 12f);
+          }
+          g.FillRectangle(Brushes.White, -1f, -1f, 2f, 2f);
+        }
+      }
     }
   }
 
   // Renders the overlay artwork over a flat wallpaper colour and returns a PNG.
   // Pure and offscreen: no window, no desktop access. Used by tests and docs.
-  public static string CursorPreview(string text, float scale, int red, int green, int blue)
+  public static string CursorPreview(string text, float scale, int red, int green, int blue, string sourceLabel = "Fast")
   {
-    string label = CursorLabel(text);
+    string label = CursorLabel(text, sourceLabel);
     using (var font = CursorFont())
     using (var stream = new MemoryStream())
     {
@@ -658,7 +695,7 @@ public static class SkywingNative
     }
   }
 
-  static void Show(Point p, string text, Rectangle area, bool guard)
+  static void Show(Point p, string text, Rectangle area, bool guard, string sourceLabel = "")
   {
     if (overlay == null)
     {
@@ -678,7 +715,7 @@ public static class SkywingNative
       ready.Dispose();
     }
 
-    overlay.Invoke(new Action(() => overlay.Draw(p, text, area, guard)));
+    overlay.Invoke(new Action(() => overlay.Draw(p, text, area, guard, BadgeSource(sourceLabel))));
   }
 
   public static void Hide()
@@ -958,7 +995,7 @@ public static class SkywingNative
     return moved && NearPoint(landed, target, 2);
   }
 
-  static object Borrow(bool show, string id, Rectangle area, bool guard, IntPtr hwnd, Point p, Point to, string type, string button, int count, int delta, string text, int[] keys, int holdMs = 0)
+  static object Borrow(bool show, string id, Rectangle area, bool guard, IntPtr hwnd, Point p, Point to, string type, string button, int count, int delta, string text, int[] keys, int holdMs = 0, string sourceLabel = "")
   {
     for (int i = 0; i < 15 && Held(); i++)
       Thread.Sleep(20);
@@ -1111,11 +1148,11 @@ public static class SkywingNative
     }
 
     if (show && (!guard || !area.Contains(CursorPosition())))
-      Show(to, type, area, guard);
+      Show(type == "click" ? p : to, type, area, guard, sourceLabel);
     return Ok("flash-borrow", focusRestored);
   }
 
-  public static object Act(string id, int x, int y, int w, int h, bool guard, bool show, bool borrow, string type, int px, int py, int tx, int ty, string button, int count, int delta, string text, string[] chord, string intent, int holdMs = 0)
+  public static object Act(string id, int x, int y, int w, int h, bool guard, bool show, bool borrow, string type, int px, int py, int tx, int ty, string button, int count, int delta, string text, string[] chord, string intent, int holdMs = 0, string sourceLabel = "")
   {
     var area = new Rectangle(x, y, w, h);
     var p = new Point(px, py);
@@ -1146,7 +1183,10 @@ public static class SkywingNative
       bool ignoresPost = IgnoresPostedInput(ClassOf(hwnd)) || IgnoresPostedInput(ClassOf(GetAncestor(hwnd, 2)));
       bool uiaClick = type == "click" && count == 1 && (String.IsNullOrEmpty(button) || button == "left") && !ignoresPost;
       if ((type == "text" || uiaClick) && Uia(p, type, text, area, guard))
+      {
         result = Ok("uia");
+        if (sourceLabel != "Terra") sourceLabel = "UIA";
+      }
       else
       {
         if (guard && area.Contains(CursorPosition()))
@@ -1163,12 +1203,12 @@ public static class SkywingNative
         else if (!borrow)
           return Block("Control requires focus or physical cursor (focusless-only mode)");
         else
-          return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys, holdMs);
+          return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys, holdMs, sourceLabel);
       }
     }
 
     if (show && (!guard || !area.Contains(CursorPosition())))
-      Show(to, type == "semantic" ? intent : type, area, guard);
+      Show(type == "click" ? p : to, type == "semantic" ? intent : type, area, guard, type == "move" || type == "semantic" ? "" : sourceLabel);
     return result;
   }
 }

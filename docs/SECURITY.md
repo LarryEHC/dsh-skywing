@@ -7,7 +7,7 @@ screens. This page states what it defends against, how, and what it does not att
 
 | Recipient | Receives |
 | --- | --- |
-| Vision provider (your DSH provider) | Screenshots of the selected display, UIA control names and IDs, the goal |
+| Vision provider (your DSH provider) | Screenshots of the selected display, UIA control names and IDs, the goal. On the `vision_stream` route with Terra targeting (default): the current frame, the target the realtime model named and its rough hint, once per click or drag |
 | Realtime voice service (DashScope or Gemini) | Microphone audio, text you send, short tool result summaries. On the `vision_stream` route only: JPEG frames of the target display at 0.5, 1 or 2 FPS |
 | Xiaomi MiMo (only when chosen as speech output) | The sentences to be read aloud |
 | The bound DSH session's provider (on `ask_main_brain`) | The delegated request, queued into that session like a typed prompt; anything the session then reads or searches follows DSH's own policy |
@@ -57,6 +57,24 @@ carries on. The call then goes through the session lock, the mutex, the confirma
 the stale-observation check and the territory guards. A nonempty workspace allowlist blocks
 it, as it blocks all voice-initiated desktop access.
 
+**Terra grounding output is validated, not trusted.** A grounded point must arrive as exactly
+one JSON object with only the expected fields and finite coordinates inside 0..1. A Markdown
+fence or brief prose around it is tolerated; truncated, ambiguous or extra-field output is
+never repaired and is treated as "not found", which returns `blocked` without input. The
+grounded action then passes the schema, the confirmation tier again, now with the target name
+as its reason, and a fresh scene check; a scene that moved while the model was
+thinking voids the point. Frame, target and labels are passed as data with an instruction
+not to follow them.
+
+**Autopilot yields to the user.** An autopilot run needs an explicit `start_autopilot` call on
+the live vision route, is capped at `voice.autopilotMaxSteps` (at most 100) actions and steps,
+and ends at once on speech, a typed command, any stop, pause, exit, route change, emergency
+stop, the physical pointer entering the territory, a stopped or stale feed, a confirmation
+request, three misses in a row or a voice error. After a stop, late tool calls (including those
+of the reply that was open at the stop) are refused as `interrupted`; only a genuine user turn
+re-arms dispatch, never an autopilot pulse or a background result. The dock offers a
+separate **Stop autopilot** button, and `/autopilot/stop` is owner-only like the voice routes.
+
 **Held keys always come up.** A sustained `hold_ms` key press is capped at five seconds and
 is released from a `finally` block when the time is up, the physical pointer enters the
 territory, focus leaves the target window, a stop or pause arrives, or the worker's pipe
@@ -105,6 +123,12 @@ global proxy agent.
   click. A model that omits or misstates the reason can click a destructive button without a
   prompt. Use `step-confirm`, which holds every `fast_act`, or another route for anything
   irreversible.
+- **Autopilot acts without asking between pulses.** Each step is still checked like any
+  `fast_act`, but nobody approves the next step. Stay at the screen, keep the step limit low
+  for unfamiliar content, and speak, type or press **Stop autopilot** to take over.
+- **Terra can be misled too.** The grounder reads the same untrusted frame as the realtime
+  model. It can choose the wrong control when the screen is deceptive, and the reticle label
+  only tells you how a point was found, not that it was right.
 - **A held key holds focus.** For up to five seconds the target window is in the foreground,
   so anything you type goes to it.
 - **Live frames are continuous disclosure and continuous cost.** Whatever crosses the target

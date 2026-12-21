@@ -21,6 +21,8 @@ window.__ModuleLoader__.load({
       voiceTitle: '语音会话', voiceDesc: '路由决定谁来听、谁来做；播报嘴决定谁来说。保存后在下一次连接生效。',
       inputMode: '说话方式', bargeInMode: '打断方式', silenceMs: '思考停顿静音时长 (ms)', silenceHint: '1500ms 默认 / 2500ms 慢思考 / 4000ms 长停顿', routeMode: '默认路由', speechOutputMode: '默认播报嘴', autoSend: '自动发送', mimoVoice: 'MiMo 音色', mimoBaseUrl: 'MiMo 接口地址', mimoModel: 'MiMo 模型',
       routeVision: '极速视频流 (高帧率直驱)', videoFps: '视频帧率', visionLive: '视频流', visionPaused: '鼠标在副屏已停推',
+      visionTargeting: '视频流瞄准方式', aimTerra: 'Terra 精准瞄准（推荐）', aimDirect: '极速直点（实时模型）',
+      autopilotMaxSteps: '自动驾驶最大步数', pilotStep: '自动驾驶 · 第 {step} 步', stopPilot: '停自动驾驶',
       visionHint: '视频流模式会持续向语音服务发送屏幕画面。帧率越高费用越高，请勿用于受反作弊保护的游戏。',
       route_realtime_butler: '实时管家 (0.3s秒回)', route_conversation: '对话+控屏 (主脑前台)', route_direct_subbrain: '极速纯控屏', route_escort_only: '0费护航',
       input_toggle: '自由说 · 停顿发送', input_hold: '按住说话 · 松手才发', barge_auto: '自动发声打断', barge_manual: '手动打断',
@@ -74,6 +76,8 @@ window.__ModuleLoader__.load({
       voiceTitle: 'Voice session', voiceDesc: 'The route decides who listens and who acts; the speech output decides who talks. Applies on the next connection.',
       inputMode: 'Input mode', bargeInMode: 'Interruption mode', silenceMs: 'Silence duration (ms)', silenceHint: '1500ms default / 2500ms thinking / 4000ms long pause', routeMode: 'Default route', speechOutputMode: 'Default speech output', autoSend: 'Auto send', mimoVoice: 'MiMo voice', mimoBaseUrl: 'MiMo base URL', mimoModel: 'MiMo model',
       routeVision: 'Live vision stream (fast direct)', videoFps: 'Video frame rate', visionLive: 'Live video', visionPaused: 'Stream paused: cursor on secondary display',
+      visionTargeting: 'Vision targeting', aimTerra: 'Terra precision (recommended)', aimDirect: 'Direct (realtime model)',
+      autopilotMaxSteps: 'Autopilot step limit', pilotStep: 'Autopilot · Step {step}', stopPilot: 'Stop autopilot',
       visionHint: 'Live vision continuously sends screen frames to the voice provider. Higher FPS costs more. Avoid games with anti-cheat protection.',
       route_realtime_butler: 'Realtime butler (0.3 s replies)', route_conversation: 'Conversation + control (main brain)', route_direct_subbrain: 'Direct desktop control', route_escort_only: 'Escort only (no voice cost)',
       input_toggle: 'Open mic · send on pause', input_hold: 'Hold to talk · send on release', barge_auto: 'Interrupt by speaking', barge_manual: 'Manual interruption',
@@ -328,6 +332,7 @@ window.__ModuleLoader__.load({
     const options = (prefix, ids) => ids.map(id => ({ id, name: t(prefix + id) }));
     const routes = () => [{ id: 'realtime_butler', name: t('route_realtime_butler') }, { id: 'vision_stream', name: t('routeVision') },
       ...options('route_', ['conversation', 'direct_subbrain', 'escort_only'])];
+    const targetingOptions = () => [{ id: 'terra', name: t('aimTerra') }, { id: 'direct', name: t('aimDirect') }];
     const fpsOptions = [0.5, 1, 2].map(id => ({ id, name: id + ' FPS' }));
     const optionValue = (key, value) => key === 'videoFps' ? Number(value) : value;
     // Language-neutral telemetry: rate, frames sent, last frame size and capture time.
@@ -477,7 +482,7 @@ window.__ModuleLoader__.load({
         if (changed && !keep) closeMic();
         else if (mouth) mic?.flush();
         if (lock.paused || prev.lockedAt !== lock.lockedAt) pending = '';
-        update({ lock, ...(changed && { background: false, main: 'idle', playing: false, error: '', entries: [], subtitle: '' }) });
+        update({ lock, ...(changed && { autopilot: null, background: false, main: 'idle', playing: false, error: '', entries: [], subtitle: '' }) });
         if (!lock.paused && owns(lock) && ((changed && !keep) || !mic)) void listen(lock);
       }
       async function deliver({ text, sessionId, final }) {
@@ -526,6 +531,7 @@ window.__ModuleLoader__.load({
           })().catch(failed);
           return;
         }
+        if (type === 'autopilot') update({ autopilot: e });
         if (type === 'vision') update({ vision: e });
         if (type === 'desktop') update({ running: e.running });
         if (type === 'state') {
@@ -562,7 +568,7 @@ window.__ModuleLoader__.load({
         stream = new EventSource(originBase() + API + 'events' + query, { withCredentials: true });
         stream.onopen = () => { connected = true; update({ error: '' }); for (const finish of [...opened]) finish(true); };
         stream.onerror = () => { connected = false; if (snapshot.lock.locked) update({ error: t('reconnecting') }); };
-        for (const type of ['lock', 'state', 'desktop', 'vision', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'main_brain_bg', 'main_brain_dispatch', 'tts_audio']) {
+        for (const type of ['lock', 'state', 'desktop', 'vision', 'autopilot', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'main_brain_bg', 'main_brain_dispatch', 'tts_audio']) {
           stream.addEventListener(type, event => receive(type, JSON.parse(event.data)));
         }
       }
@@ -606,6 +612,7 @@ window.__ModuleLoader__.load({
           return () => { if (composer === value) composer = undefined; };
         },
         start, open, togglePause, beginHold, endHold, release: () => stop(), emergency: () => stop(true),
+        stopPilot: () => api('autopilot/stop' + lease(snapshot.lock), {}).catch(failed),
         options: patch => { unlockAudio(); return api('lock/options' + lease(snapshot.lock), patch).catch(failed); },
       };
     })();
@@ -729,6 +736,9 @@ window.__ModuleLoader__.load({
           credential(t('credMimo'), data.mimoCredential, data.mimoCredential?.source === 'voice-mode' ? t('reused') : undefined)),
         tab === 'voice' && h('article', { className: 'fields voice' }, head('voiceTitle', 'voiceDesc'),
           field('routeMode', 'voice', 'routeMode', routes()), field('speechOutputMode', 'voice', 'speechOutputMode', mouths()),
+          field('visionTargeting', 'voice', 'visionTargeting', targetingOptions()),
+          field('autopilotMaxSteps', 'voice', 'autopilotMaxSteps', null, false, { type: 'number', min: 1, max: 100, step: 1,
+            onChange: e => change('voice', 'autopilotMaxSteps', Number(e.target.value)) }),
           h('div', { className: 'hinted' }, field('videoFps', 'voice', 'videoFps', fpsOptions), h('small', null, t('visionHint'))),
           field('kind', 'voice', 'kind', [{ id: kinds[0], name: 'DashScope · Qwen Omni' }, { id: kinds[1], name: 'Gemini Live' }]),
           field('model', 'voice', 'model', presets[Number(gemini)], true),
@@ -795,7 +805,7 @@ window.__ModuleLoader__.load({
     }
     // Composer dock. Row 1: status, bound session, pause and exit. Row 2: live options and the subtitle.
     function Dock({ sessionId }) {
-      const { lock, state, main, background, playing, running, holding, subtitle, error, vision } = useRuntime();
+      const { lock, state, main, background, playing, running, holding, subtitle, error, vision, autopilot } = useRuntime();
       if (!lock.locked) return null;
       const disabled = !owns(lock);
       const busy = running || state === 'executing';
@@ -806,6 +816,7 @@ window.__ModuleLoader__.load({
         : lock.routeMode === 'escort_only' ? 'on' : state === 'connecting' ? 'warn' : undefined;
       const select = (key, name, choices) => h('select', { value: lock[key], disabled, title: name, 'aria-label': name,
         onChange: e => skywingTabRuntime.options({ [key]: optionValue(key, e.target.value) }) }, ...choices.map(o => h('option', { key: o.id, value: o.id }, o.name)));
+      const piloting = autopilot?.active && !lock.paused && lock.routeMode === 'vision_stream';
       const voiced = lock.routeMode !== 'escort_only';
       return h('div', { className: 'sky dock' }, h('style', null, css),
         h('div', { className: 'row' }, h('span', { className: 'badge', 'data-tone': tone }, label),
@@ -813,7 +824,10 @@ window.__ModuleLoader__.load({
           h('strong', { title: lock.sessionId }, lock.sessionTitle || lock.sessionId),
           sessionId !== lock.sessionId && h('button', { type: 'button', onClick: () => skywingTabRuntime.open(lock.sessionId) }, t('backToSession')),
           h('button', { type: 'button', disabled, className: lock.paused ? 'push primary' : 'push', onClick: skywingTabRuntime.togglePause }, lock.paused ? t('resume') : t('pause')),
-          h('button', { type: 'button', className: 'danger', onClick: skywingTabRuntime.emergency }, t('exit'))),
+          h('button', { type: 'button', className: 'danger', onClick: skywingTabRuntime.emergency }, t('exit')),
+          piloting && h('span', { className: 'badge', role: 'status', 'data-tone': 'live' },
+            t('pilotStep').replace('{step}', autopilot.step + '/' + autopilot.maxSteps)),
+          piloting && h('button', { type: 'button', disabled, className: 'danger', onClick: skywingTabRuntime.stopPilot }, t('stopPilot'))),
         h('div', { className: 'row' }, select('routeMode', t('routeLabel'), routes()), select('speechOutputMode', t('mouthLabel'), mouths()),
           voiced && select('inputMode', t('inputMode'), inputs()),
           voiced && select('bargeInMode', t('bargeInMode'), interruptions()),
@@ -839,6 +853,7 @@ window.__ModuleLoader__.load({
           h('label', { className: 'check' }, h('input', { type: 'checkbox', disabled, checked: lock.autoSend,
             onChange: e => skywingTabRuntime.options({ autoSend: e.target.checked }) }), t('autoSend')),
           lock.routeMode === 'vision_stream' && select('videoFps', t('videoFps'), fpsOptions),
+          lock.routeMode === 'vision_stream' && select('visionTargeting', t('visionTargeting'), targetingOptions()),
           lock.routeMode === 'vision_stream' && !lock.paused && vision?.active && h('span', { className: 'badge', title: visionStats(vision) + '\n' + t('visionHint'),
             'data-tone': vision.pausedByCursor ? 'warn' : 'live' }, vision.pausedByCursor ? t('visionPaused') : t('visionLive') + ' · ' + vision.fps + ' FPS'),
           (error || subtitle) && h('small', { role: 'status' }, error || subtitle.slice(-140))));
