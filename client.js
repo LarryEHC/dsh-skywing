@@ -55,7 +55,7 @@ window.__ModuleLoader__.load({
       connecting: '连接中', listening: '聆听中', speaking: '播报中', executing: '执行中', failure: '连接异常', send: '发送文字', user: '你', assistant: '管家', action: '系统',
       dirty: '请先保存改动', stopped: '已发送急停', retry: '重新读取',
       dockPaused: '已暂停（点恢复继续）', dockExecuting: '控屏执行中', dockMimo: 'MiMo 播报中', dockThinking: '主脑处理中', dockEscort: '0费护航中',
-      dockSpeaking: '实时播报中', dockOffline: '语音未连接', pause: '暂停', resume: '恢复', exit: '退出控屏', routeLabel: '路由模式', mouthLabel: '播报嘴',
+      dockSpeaking: '实时播报中', dockOffline: '语音未连接', stitchPending: '等待停顿拼接… ', pause: '暂停', resume: '恢复', exit: '退出控屏', routeLabel: '路由模式', mouthLabel: '播报嘴',
       holdHint: '松手发送，Esc 取消', holdActive: '松手发送 · Esc 取消', holdIdle: '按住说话 (或长按 Ctrl)', pauseShort: '停顿',
       btnOther: 'Skywing 正在另一对话运行中，请先停止后再切换', btnPaused: '已暂停 · 点恢复', btnActive: '控屏中 · 点暂停', btnStart: '开启 Skywing 控屏',
       errLocked: 'Skywing 正在另一对话或标签页运行中。', errNoSession: '当前界面尚未建立对话，请先点进一个对话后再开启 Skywing。',
@@ -114,7 +114,7 @@ window.__ModuleLoader__.load({
       connecting: 'Connecting', listening: 'Listening', speaking: 'Speaking', executing: 'Executing', failure: 'Connection error', send: 'Send text', user: 'You', assistant: 'Butler', action: 'System',
       dirty: 'Save changes first', stopped: 'Emergency stop sent', retry: 'Reload',
       dockPaused: 'Paused (resume to continue)', dockExecuting: 'Controlling the desktop', dockMimo: 'MiMo speaking', dockThinking: 'Main brain working', dockEscort: 'Escort only',
-      dockSpeaking: 'Speaking', dockOffline: 'Voice offline', pause: 'Pause', resume: 'Resume', exit: 'Exit control', routeLabel: 'Route', mouthLabel: 'Speech output',
+      dockSpeaking: 'Speaking', dockOffline: 'Voice offline', stitchPending: 'Waiting to send… ', pause: 'Pause', resume: 'Resume', exit: 'Exit control', routeLabel: 'Route', mouthLabel: 'Speech output',
       holdHint: 'Release to send, Esc to cancel', holdActive: 'Release to send · Esc cancels', holdIdle: 'Hold to talk (or hold Ctrl)', pauseShort: 'Pause',
       btnOther: 'Skywing is running in another conversation. Stop it there before switching.', btnPaused: 'Paused · click to resume', btnActive: 'Controlling · click to pause', btnStart: 'Start Skywing control',
       errLocked: 'Skywing is running in another conversation or tab.', errNoSession: 'No conversation is open yet. Open one, then start Skywing.',
@@ -382,7 +382,68 @@ window.__ModuleLoader__.load({
         update({ error: t('errOpen') });
       }
       let holding, ctrlTimer, recorded = false;
+      let stitchParts = [], stitchTimer = null, stitchSessionId = '', stitchLockedAt = 0, userSpeaking = false;
+      function joinUtterances(parts) {
+        let out = '';
+        for (const raw of parts) {
+          const seg = String(raw || '').trim();
+          if (!seg) continue;
+          if (!out) { out = seg; continue; }
+          out += (/[A-Za-z0-9]$/.test(out) && /^[A-Za-z0-9]/.test(seg) ? ' ' : '') + seg;
+        }
+        return out;
+      }
+      function clearStitch(dropSubtitle = true) {
+        if (stitchTimer) { clearTimeout(stitchTimer); stitchTimer = null; }
+        const had = stitchParts.length > 0;
+        stitchParts = []; stitchSessionId = ''; stitchLockedAt = 0;
+        if (dropSubtitle && had) update({ subtitle: '' });
+      }
+      function stitchWaitMs(lock) {
+        if (lock.routeMode !== 'conversation' || !lock.autoSend || lock.inputMode !== 'toggle') return 0;
+        const ms = lock.silenceMs;
+        if (!Number.isInteger(ms) || ms <= 0) return 0;
+        // Upstream ASR (e.g. gummy-realtime-v1) already pauses ~600ms before emitting completed;
+        // hold the remaining silence window client-side so clauses stitch into one prompt.
+        return Math.max(0, ms - 600);
+      }
+      function flushStitch() {
+        if (stitchTimer) { clearTimeout(stitchTimer); stitchTimer = null; }
+        const text = joinUtterances(stitchParts), sessionId = stitchSessionId, lockedAt = stitchLockedAt;
+        stitchParts = []; stitchSessionId = ''; stitchLockedAt = 0;
+        if (!text) return;
+        update({ subtitle: '' });
+        const { lock } = snapshot;
+        if (!owns(lock) || lock.paused || lock.routeMode !== 'conversation' || !lock.autoSend ||
+            lock.sessionId !== sessionId || lock.lockedAt !== lockedAt) return;
+        void deliver({ text, sessionId, final: true }).catch(() => update({ error: t('errDispatchSession') }));
+      }
+      function armStitch(lock) {
+        if (stitchTimer) { clearTimeout(stitchTimer); stitchTimer = null; }
+        if (!stitchParts.length || userSpeaking) return;
+        const wait = stitchWaitMs(lock);
+        if (wait <= 0) return flushStitch();
+        stitchTimer = setTimeout(flushStitch, wait);
+      }
+      function queueUtterance(e) {
+        const { lock } = snapshot;
+        if (lock.paused || !owns(lock) || e.sessionId !== lock.sessionId || !e.final || lock.routeMode !== 'conversation') return;
+        const wait = stitchWaitMs(lock);
+        if (wait <= 0) {
+          clearStitch(false);
+          void deliver(e).catch(() => update({ error: t('errDispatchSession') }));
+          return;
+        }
+        if (stitchSessionId && (stitchSessionId !== e.sessionId || stitchLockedAt !== lock.lockedAt)) clearStitch(false);
+        stitchSessionId = e.sessionId; stitchLockedAt = lock.lockedAt;
+        const seg = String(e.text || '').trim();
+        if (seg) stitchParts.push(seg);
+        userSpeaking = false;
+        update({ subtitle: t('stitchPending') + joinUtterances(stitchParts) });
+        armStitch(lock);
+      }
       function closeMic() {
+        clearStitch(false); userSpeaking = false;
         clearTimeout(ctrlTimer); ctrlTimer = undefined;
         holding = undefined;
         if (snapshot.holding) update({ holding: false });
@@ -496,6 +557,7 @@ window.__ModuleLoader__.load({
         const keep = mic && !lock.paused && owns(lock) && lock.routeMode === 'escort_only' && prev.lockedAt === lock.lockedAt && prev.routeMode === lock.routeMode;
         if (changed && !keep) closeMic();
         else if (mouth) mic?.flush();
+        if (changed || lock.paused || !lock.locked || !lock.autoSend) { clearStitch(false); userSpeaking = false; }
         if (lock.paused || prev.lockedAt !== lock.lockedAt) pending = '';
         update({ lock, ...(changed && { autopilot: null, background: false, main: 'idle', playing: false, error: '', entries: [], subtitle: '' }) });
         if (!lock.paused && owns(lock) && ((changed && !keep) || !mic)) void listen(lock);
@@ -552,6 +614,7 @@ window.__ModuleLoader__.load({
         if (type === 'desktop') update({ running: e.running });
         if (type === 'state') {
           update({ state: e.state });
+          if (e.state === 'error' || e.state === 'idle') { clearStitch(false); userSpeaking = false; }
           if (e.state === 'error') {
             closeMic();
             // The host prefixes the upstream reason in Chinese; show it verbatim when present.
@@ -562,8 +625,22 @@ window.__ModuleLoader__.load({
         }
         if (type === 'main_brain_bg') update({ background: e.state === 'running' });
         if (type === 'main_turn') update({ main: e.state });
-        if (type === 'barge_in') { mic?.flush(); update({ main: 'idle' }); }
-        if (type === 'utterance') { void deliver(e).catch(() => update({ error: t('errDispatchSession') })); return; }
+        if (type === 'speech_state') {
+          userSpeaking = !!e.active;
+          if (userSpeaking) { if (stitchTimer) { clearTimeout(stitchTimer); stitchTimer = null; } }
+          else if (stitchParts.length) armStitch(snapshot.lock);
+          return;
+        }
+        if (type === 'barge_in') {
+          mic?.flush(); update({ main: 'idle' });
+          if (e?.stop) { clearStitch(true); userSpeaking = false; }
+          else if (stitchParts.length) { userSpeaking = true; if (stitchTimer) { clearTimeout(stitchTimer); stitchTimer = null; } }
+        }
+        if (type === 'utterance') { queueUtterance(e); return; }
+        if (type === 'transcript' && e.role === 'user' && e.final === false && stitchParts.length) {
+          userSpeaking = true;
+          if (stitchTimer) { clearTimeout(stitchTimer); stitchTimer = null; }
+        }
         if (type === 'audio_delta' && snapshot.lock.speechOutputMode === 'realtime') mic?.play(e.audio);
         if (type === 'tts_audio' && snapshot.lock.speechOutputMode === 'mimo') {
           mic?.play(e.data, true); update({ subtitle: e.caption });
@@ -574,7 +651,10 @@ window.__ModuleLoader__.load({
           if (last?.role === 'assistant' && e.role === 'assistant') entries[entries.length - 1] = { ...e, text: (last.text + e.text).slice(-2000) };
           else if (last?.role === 'user' && last.final === false && e.role === 'user') entries[entries.length - 1] = e;
           else entries.push(e);
-          update({ entries, subtitle: entries.at(-1).text });
+          const subtitle = stitchParts.length
+            ? t('stitchPending') + joinUtterances([...stitchParts, ...(e.role === 'user' && e.final === false ? [e.text] : [])])
+            : entries.at(-1).text;
+          update({ entries, subtitle });
         }
       }
       function ensureStream() {
@@ -584,7 +664,7 @@ window.__ModuleLoader__.load({
         stream = new EventSource(originBase() + API + 'events' + query, { withCredentials: true });
         stream.onopen = () => { connected = true; update({ error: '' }); for (const finish of [...opened]) finish(true); };
         stream.onerror = () => { connected = false; if (snapshot.lock.locked) update({ error: t('reconnecting') }); };
-        for (const type of ['lock', 'state', 'desktop', 'actuator', 'vision', 'autopilot', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'main_brain_bg', 'main_brain_dispatch', 'tts_audio']) {
+        for (const type of ['lock', 'state', 'desktop', 'actuator', 'vision', 'autopilot', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'speech_state', 'action', 'main_turn', 'main_brain_bg', 'main_brain_dispatch', 'tts_audio']) {
           stream.addEventListener(type, event => receive(type, JSON.parse(event.data)));
         }
       }

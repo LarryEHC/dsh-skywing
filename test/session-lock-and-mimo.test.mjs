@@ -1248,3 +1248,73 @@ test('client media: real pump errors surface server details and track.onended re
   for (let i = 0; i < 10 && !c.state().error; i++) await tick();
   assert.match(c.state().error, /Voice session not ready/);
 });
+
+test('client conversation stitch: waits out silenceMs, freezes while user speaks, stitches clauses, recovers from cough, cancels on stop/pause, immediate on hold', async () => {
+  const sent = [];
+  const c = loadClient({ sessions: { binding: () => ({ session: { prompt: async (parts) => { sent.push(parts[0].text); return { ok: true }; } } }) } });
+  c.stream.onopen();
+  c.slots[3].render({ sessionId: 'A' });
+  const toggleLock = { ...clientLock, inputMode: 'toggle', silenceMs: 680 }; // wait = 80ms
+  c.stream.send('lock', toggleLock); await tick();
+
+  // 1. Clause 1 arrives -> buffered (not sent immediately), subtitle shows stitching preview.
+  c.stream.send('utterance', { sessionId: 'A', final: true, text: '我打算把项目' });
+  assert.deepEqual(sent, []);
+  assert.match(c.state().subtitle, /等待停顿拼接… 我打算把项目/);
+
+  // 2. User resumes speaking before 80ms -> timer freezes even past 110ms.
+  await delay(30);
+  c.stream.send('speech_state', { active: true });
+  c.stream.send('transcript', { role: 'user', final: false, text: '推到GitHub' });
+  assert.match(c.state().subtitle, /我打算把项目推到GitHub/);
+  await delay(110);
+  assert.deepEqual(sent, [], 'must never send mid-sentence while user is speaking');
+
+  // 3. Clause 2 arrives -> stitched cleanly, then delivered once after 80ms quiet window.
+  c.stream.send('utterance', { sessionId: 'A', final: true, text: '推到 GitHub' });
+  c.stream.send('utterance', { sessionId: 'A', final: true, text: 'now' });
+  assert.deepEqual(sent, []);
+  await delay(120);
+  assert.deepEqual(sent, ['我打算把项目推到 GitHub now']);
+  assert.equal(c.state().subtitle, '');
+
+  // 4. Stray cough (speech_state true -> false without new utterance) re-arms timer so buffer never stalls.
+  c.stream.send('utterance', { sessionId: 'A', final: true, text: '帮我查一下' });
+  await delay(20);
+  c.stream.send('speech_state', { active: true });
+  await delay(100);
+  assert.equal(sent.length, 1);
+  c.stream.send('speech_state', { active: false });
+  await delay(120);
+  assert.deepEqual(sent, ['我打算把项目推到 GitHub now', '帮我查一下']);
+
+  // 5. Explicit spoken stop (barge_in with stop:true) or pause discards buffered speech.
+  c.stream.send('utterance', { sessionId: 'A', final: true, text: '先别发这段' });
+  c.stream.send('barge_in', { stop: true });
+  await delay(120);
+  assert.equal(sent.length, 2, 'spoken stop cancels buffered utterance');
+
+  c.stream.send('utterance', { sessionId: 'A', final: true, text: '暂停前的话' });
+  c.stream.send('lock', { ...toggleLock, paused: true });
+  await delay(120);
+  assert.equal(sent.length, 2, 'pause discards buffered utterance');
+
+  // 6. Hold-to-talk sends immediately with 0ms stitch delay.
+  c.stream.send('lock', { ...toggleLock, paused: false, inputMode: 'hold', silenceMs: 2500 }); await tick();
+  c.stream.send('utterance', { sessionId: 'A', final: true, text: '按住说话秒发' });
+  assert.deepEqual(sent.at(-1), '按住说话秒发');
+});
+
+test('voice emits lightweight speech_state even in manual barge-in without polluting status().events, and flags stop barge_in', async t => {
+  const { voice, receive } = socketFixture(t, { voice: { routeMode: 'conversation', bargeInMode: 'manual', silenceMs: 2500 } });
+  const seen = [];
+  voice.subscribe(e => seen.push(e));
+  await voice.start({ sessionId: 'A', routeMode: 'conversation', bargeInMode: 'manual', silenceMs: 2500 });
+  receive({ type: 'input_audio_buffer.speech_started' });
+  receive({ type: 'input_audio_buffer.speech_stopped' });
+  receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: '停止' });
+  assert.deepEqual(seen.filter(e => e.type === 'speech_state').map(e => e.active), [true, false]);
+  assert.equal(voice.status().events.some(e => e.type === 'speech_state'), false);
+  assert.equal(seen.find(e => e.type === 'barge_in')?.stop, true);
+  await voice.stop();
+});
