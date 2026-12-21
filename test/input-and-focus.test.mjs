@@ -1,0 +1,350 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { PassThrough, Readable } from 'node:stream';
+import test from 'node:test';
+import { setImmediate as tick } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { toDeskDiveCommand } from '../lib/actuator-deskdive.js';
+import { DualMonitorActuator, SwitchingActuator } from '../lib/actuator-dual-monitor.js';
+import { normalizeConfig } from '../lib/config.js';
+import { assessActionRisk } from '../lib/safety.js';
+import { DesktopTaskOrchestrator } from '../lib/orchestrator.js';
+import { fastActions, sanitizeActions } from '../lib/subbrain-dsh.js';
+import { DashScopeRealtimeVoice } from '../lib/voice-dashscope.js';
+import { registerWebApi } from '../lib/web-api.js';
+
+const modes = ['flash-borrow', 'keep-focus', 'takeover', 'focusless-only'];
+const plain = { type: 'text', text: 'hello' };
+const atomic = { ...plain, reason: 'Search field', x: 0.1, y: 0.5, submit: true };
+const bounds = { x: 100, y: 0, width: 100, height: 100 };
+const home = join(process.cwd(), randomUUID()); // Nonexistent, never consult the real profile.
+
+test('strict text schema: coordinates are paired, submit is boolean, clickFirst is internal', () => {
+  for (const action of [plain, atomic, { ...plain, x: 0, y: 1, submit: false }]) {
+    assert.deepEqual(sanitizeActions([action]), [action]);
+    assert.deepEqual(fastActions([action], true), [action]);
+  }
+  for (const extra of [{ x: 0 }, { y: 0 }, { x: 2, y: 0 }, { x: null, y: 0 }, { x: 0, y: NaN },
+    { submit: 1 }, { submit: 'true' }, { submit: null }, { clickFirst: true }, { som_id: 1 }]) {
+    assert.throws(() => fastActions([{ ...plain, ...extra }], true));
+  }
+});
+
+function desktop(kind = 'dual-monitor') {
+  const targets = [], calls = [];
+  const actuator = { kind, observe: () => ({ bounds, image: { base64: 'AA==' }, envelope: { seq: 1 } }),
+    status: () => ({ state: 'ready', next_seq: calls.length + 1 }),
+    act(action, envelope, controls, signal, options) { calls.push({ action, envelope, ...options }); return { ok: true }; } };
+  const subBrain = { groundPoint(input) { targets.push(input); return { found: true, x: 0.4, y: 0.7 }; } };
+  const orchestrator = new DesktopTaskOrchestrator({ actuator, subBrain, config: { actuator: { kind } } });
+  return { targets, calls, orchestrator, run: (action, targeting) => orchestrator.actFast({ actions: [action], targeting }) };
+}
+
+test('Terra targets named and coordinate-only text, not untargeted text or direct input', async () => {
+  const d = desktop();
+  for (const a of [atomic, { ...plain, reason: 'Dialog' }, { ...plain, x: 0, y: 1 }]) {
+    assert.equal((await d.run(a)).actionsExecuted, 1);
+    assert.equal(d.calls.at(-1).sourceLabel, 'Terra');
+    assert.deepEqual(d.calls.at(-1).action, { ...a, x: 0.4, y: 0.7, clickFirst: true });
+  }
+  assert.deepEqual(d.targets.map(t => t.hintPoint), [{ x: 0.1, y: 0.5 }, undefined, { x: 0, y: 1 }]);
+  await d.run(plain); await d.run(atomic, 'direct');
+  assert.deepEqual(d.calls.at(-2).action, plain);
+  assert.equal(d.calls.at(-1).action.x, atomic.x);
+  assert.equal(d.targets.length, 3);
+  d.orchestrator.subBrain.groundPoint = () => ({ found: false });
+  assert.equal((await d.run(atomic)).status, 'blocked');
+  assert.equal(d.calls.length, 5);
+});
+
+test('DeskDive sends clean, separately sequenced click/text/Enter; no submit after rejection', async () => {
+  const d = desktop('deskdive');
+  assert.equal((await d.run(atomic)).actionsExecuted, 3);
+  assert.deepEqual(d.calls.map(a => a.envelope.seq), [1, 2, 3]);
+  assert.equal(d.calls[0].sourceLabel, 'Terra');
+  assert.equal(d.calls[0].action.x, 0.4);
+  assert.deepEqual(d.calls[1].action, plain);
+  assert.deepEqual(d.calls.slice(1).map(a => toDeskDiveCommand(a.action)), [{ action: { text: 'hello' } }, { action: { key: { chord: ['Enter'] } } }]);
+  const rejected = [];
+  d.orchestrator.actuator.act = a => { rejected.push(a); return { status: 'blocked' }; };
+  assert.equal((await d.run({ ...plain, submit: true })).status, 'blocked');
+  assert.deepEqual(rejected, [plain]);
+});
+
+for (const kind of ['dashscope-qwen-omni-realtime', 'gemini-live']) test(`${kind}: real fast_act schema and atomic argument forwarding`, async t => {
+  const d = desktop(), sent = [];
+  let receive;
+  const voice = new DashScopeRealtimeVoice({ home, dshHome: home, toml: join(home, 'empty'), config: { kind }, orchestrator: d.orchestrator,
+    env: { DASHSCOPE_API_KEY: randomUUID(), GEMINI_API_KEY: randomUUID() },
+    connect(_, __, handlers) { receive = e => handlers.message(JSON.stringify(e)); return { send: p => sent.push(p), close() {} }; } });
+  t.after(() => voice.stop());
+  await voice.start({ sessionId: 'test', tabId: 'tab', routeMode: 'vision_stream' });
+  const gemini = kind === 'gemini-live';
+  const tools = gemini ? sent[0].setup.tools[0].functionDeclarations : sent[0].session.tools;
+  assert.equal(tools.find(t => t.name === 'fast_act').parameters.properties.submit.type, gemini ? 'BOOLEAN' : 'boolean');
+  if (gemini) {
+    receive({ setupComplete: {} });
+    receive({ toolCall: { functionCalls: [{ id: 'one', name: 'fast_act', args: atomic }] } });
+  } else {
+    assert.match(sent[0].session.instructions, /fast_act\(\{ type: "text".*submit: true/);
+    receive({ type: 'response.function_call_arguments.done', name: 'fast_act', arguments: JSON.stringify(atomic), call_id: 'one' });
+  }
+  await tick();
+  assert.equal(d.calls.length, 1);
+  assert.equal(d.calls[0].sourceLabel, 'Terra');
+  assert.deepEqual(d.calls[0].action, { ...atomic, x: 0.4, y: 0.7, clickFirst: true });
+});
+
+function worker(t) {
+  const requests = [];
+  const snapshot = { monitors: [{ id: 'secondary', bounds }, { id: 'primary', primary: true, bounds: { ...bounds, x: 0 } }], cursor: { x: 5, y: 5 } };
+  const dualMonitor = new DualMonitorActuator({ spawn() {
+    const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() {} });
+    proc.stdin.on('data', data => {
+      const r = JSON.parse(data);
+      requests.push(r);
+      const result = r.method === 'snapshot' ? snapshot : r.method === 'observe' ? { base64: 'AA==' } : { ok: true };
+      proc.stdout.write(JSON.stringify({ id: r.id, result }) + '\n');
+    });
+    return proc;
+  } });
+  t.after(() => dualMonitor.dispose());
+  const device = new SwitchingActuator({ dualMonitor, getKind: () => 'dual-monitor' });
+  return { device, requests, snapshot };
+}
+
+test('worker reuses text target; parked takeover survives status and capture but not buttons, movement, stop or mode change', async t => {
+  const { device, requests, snapshot } = worker(t);
+  device.configure({ fallbackMode: 'takeover' });
+  const frame = await device.observe();
+  assert.equal(requests.at(-1).mode, 'takeover');
+  await device.act(atomic, frame.envelope);
+  const first = requests.at(-1);
+  assert.deepEqual(first.point, { x: 110, y: 50 });
+  assert.deepEqual([first.mode, first.submit, first.clickFirst, first.borrow], ['takeover', true, true, true]);
+  Object.assign(snapshot, { cursor: first.point, parked: true });
+  const next = await device.observe();
+  assert.equal(next.paused, false);
+  await device.act(plain, next.envelope);
+  assert.deepEqual(requests.at(-1).point, first.point);
+  assert.equal(requests.at(-1).clickFirst, false);
+  snapshot.held = true;
+  assert.equal((await device.status()).pausedByCursor, true);
+  snapshot.held = snapshot.parked = false;
+  assert.equal((await device.status()).pausedByCursor, true);
+  snapshot.cursor = { x: 0, y: 0 };
+  const cached = await device.observe();
+  device.configure({ fallbackMode: 'keep-focus' });
+  assert.equal(requests.at(-1).method, 'hide');
+  await device.act(atomic, cached.envelope);
+  assert.equal(requests.at(-1).mode, 'keep-focus');
+  device.configure({ fallbackMode: 'takeover' });
+  await device.stop();
+  assert.equal(requests.at(-1).method, 'hide');
+  assert.equal(requests.at(-1).overlayOnly, false);
+});
+
+test('four modes validate and hot-switch on a cached frame; owner, origin and lease enforced without voice changes', async t => {
+  const { device, requests } = worker(t);
+  const handlers = {}, events = [];
+  let config = normalizeConfig({ actuator: { kind: 'dual-monitor' } }), stops = 0;
+  const configStore = { get: () => structuredClone(config), update: patch => { config = normalizeConfig({ actuator: { ...config.actuator, ...patch.actuator } }); } };
+  const ctx = { webServer: { register: r => { handlers[r.path] = r.handler; return () => {}; } } };
+  const orchestrator = new DesktopTaskOrchestrator({ actuator: device, config: configStore.get });
+  const voice = { subscribe: () => () => {}, credentialStatus: () => ({}), status: () => ({}), stop() { stops++; } };
+  const close = registerWebApi(ctx, { configStore, orchestrator, voice, env: {}, dshHome: home });
+  t.after(close);
+  async function api(path, body, origin = 'http://localhost') {
+    const url = '/skywing/api/' + path;
+    const req = Object.assign(Readable.from(body ? [JSON.stringify(body)] : []), { method: body ? 'POST' : 'GET', url, headers: { host: 'localhost', origin } });
+    const res = Object.assign(new EventEmitter(), { writeHead(status) { this.status = status; this.headersSent = true; }, write(data) { events.push(data); }, end(data) { if (data) this.data = JSON.parse(data); } });
+    await handlers[url.split('?')[0]](req, res);
+    return res;
+  }
+  const { lock } = close.lock.acquire({ tabId: 'owner', sessionId: 'one' });
+  const stream = await api('events?tabId=owner');
+  t.after(() => stream.emit('close'));
+  const url = `config?tabId=owner&lease=${lock.lockedAt}`;
+  for (const fallbackMode of modes) {
+    assert.equal(normalizeConfig({ dualMonitorFallback: { value: fallbackMode } }).actuator.fallbackMode, fallbackMode);
+    const frame = await device.observe();
+    assert.equal((await api(url, { actuator: { fallbackMode } })).status, 200);
+    assert.equal((await api('status')).data.actuator.fallbackMode, fallbackMode);
+    assert.ok(events.some(e => e.startsWith('event: actuator') && e.includes(fallbackMode)));
+    await device.act(plain, frame.envelope);
+    assert.equal(requests.at(-1).mode, fallbackMode);
+    assert.equal(requests.at(-1).borrow, fallbackMode !== 'focusless-only');
+  }
+  const patch = { actuator: { fallbackMode: 'takeover' } };
+  assert.equal((await api(url, { actuator: { fallbackMode: 'bad' } })).status, 400);
+  assert.equal((await api('config?tabId=other', patch)).status, 409);
+  assert.equal((await api('config?tabId=owner&lease=0', patch)).status, 409);
+  assert.equal((await api(url, patch, 'https://foreign.invalid')).status, 403);
+  assert.equal(config.actuator.fallbackMode, 'focusless-only');
+  assert.equal(stops, 0);
+});
+
+const cs = fileURLToPath(new URL('../lib/dual-monitor.cs', import.meta.url));
+test('PowerShell 5.1 compiles the native worker; pure parked-point helper honors 6px, territory and buttons', { skip: process.platform !== 'win32' }, () => {
+  const refs = 'System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes,WindowsBase';
+  const script = `$ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName ${refs}
+    Add-Type -Path $env:SKYWING_CS -ReferencedAssemblies ${refs}
+    $b = [Drawing.Rectangle]::new(100,0,100,100)
+    $p = [Drawing.Point]::new(105,50)
+    ConvertTo-Json -Compress @($PSVersionTable.PSVersion.ToString(),
+      [SkywingNative]::Parked($p,$p,$b,$false),
+      [SkywingNative]::Parked([Drawing.Point]::new(111,44),$p,$b,$false),
+      [SkywingNative]::Parked([Drawing.Point]::new(112,50),$p,$b,$false),
+      [SkywingNative]::Parked([Drawing.Point]::new(99,50),$p,$b,$false),
+      [SkywingNative]::Parked($p,$null,$b,$false),
+      [SkywingNative]::Parked($p,$p,$b,$true))`;
+  const result = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...process.env, SKYWING_CS: cs }, windowsHide: true, encoding: 'utf8', timeout: 60000,
+  });
+  const [version, ...checks] = JSON.parse(result);
+  assert.match(version, /^5\.1\./);
+  assert.deepEqual(checks, [true, true, false, false, false, false]);
+});
+
+test('native contracts guard capture, act, click, keyboard, submit and restoration', () => {
+  const src = readFileSync(cs, 'utf8');
+  const borrow = src.slice(src.indexOf('static object Borrow('), src.indexOf('public static object Act('));
+  const act = src.slice(src.indexOf('public static object Act('));
+  for (const section of [act, borrow]) {
+    assert.match(section, /string mode = "flash-borrow", bool submit = false, bool clickFirst = false/);
+    assert.match(section, /Interrupted\(area, guard, mode,/);
+  }
+  assert.match(src, /bool pausedByCursor = Interrupted\(area, guard, mode, CursorPosition\(\)\)/);
+  assert.match(src, /public static void Hide\(\)\s*\{\s*lastSyntheticCursor = null;/);
+  assert.match(act, /ignoresPost \|\| clickFirst \|\| submit[\s\S]*return Borrow\([\s\S]*&& Uia\(/);
+  assert.match(borrow, /bool restoreCursor = mode != "takeover";\s*bool restoreFocus = mode == "flash-borrow";/);
+  assert.match(borrow, /if \(restoreCursor && !returnedCursor\)/);
+  assert.match(borrow, /if \(restoreFocus && \(!returnedCursor \|\| GetForegroundWindow\(\) == root\)\)/);
+  assert.match(borrow, /clickFirst \|\| GetForegroundWindow\(\) != root \|\| !FocusInside[\s\S]*Send\(MouseEvent\(2, 0\)\);[\s\S]*Sleep\(28\)[\s\S]*MouseEvent\(4, 0\)[\s\S]*i < 7[\s\S]*Sleep\(20\)/);
+  assert.match(borrow, /i < 4 && !FocusInside[\s\S]*Sleep\(15\)[\s\S]*Target does not own keyboard focus/);
+  assert.match(borrow, /KeyEvent\(0, c, 4\)[\s\S]*KeyEvent\(0, c, 6\)[\s\S]*GetForegroundWindow\(\) != root[\s\S]*Send\(events.ToArray\(\)\);\s*if \(submit\)[\s\S]*Sleep\(25\)[\s\S]*GetForegroundWindow\(\) != root[\s\S]*Send\(KeyEvent\(13, 0, 0\), KeyEvent\(13, 0, 2\)\)/);
+});
+
+for (const lang of ['zh', 'en']) test(`${lang}: Settings and Dock render the same four localized policies only in dual mode`, () => {
+  let plugin, dict, index, state;
+  const slots = {};
+  const react = { createElement: (type, props, ...children) => ({ type, props, children }), useRef: () => ({}), useEffect() {},
+    useState(initial) { return [state[index++] ?? (typeof initial === 'function' ? initial() : initial), () => {}]; } };
+  const window = { __ModuleLoader__: { load({ factory }) { plugin = factory(() => react); } } };
+  runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), { window });
+  plugin.apply({ effect: f => f(), locale: { register: (_, d) => { dict = d; }, bind: () => k => dict[lang][k] },
+    slots: { inject: (_, f) => f(), register: ({ name }, render) => { slots[name] = render; } } });
+  assert.deepEqual(Object.keys(dict.zh).sort(), Object.keys(dict.en).sort());
+  const labels = lang === 'zh' ? ['无感瞬借', '焦点驻留', '接管鼠标', '纯无焦点'] : ['Flash-borrow', 'Keep focus', 'Takeover', 'Focusless'];
+  const { type, props } = slots['settings.section']();
+  for (const kind of ['dual-monitor', 'deskdive']) {
+    const config = normalizeConfig({ actuator: { kind, fallbackMode: 'keep-focus' } });
+    index = 0; state = ['desktop', { config, providers: [], models: {} }];
+    const panel = type(props);
+    index = 0; state = [{ actuator: config.actuator, lock: { locked: true, routeMode: 'escort_only', sessionId: 's' } }];
+    const dock = slots['conversation.input.dock']({ sessionId: 's' });
+    for (const node of [panel, dock]) {
+      const text = JSON.stringify(node);
+      if (lang === 'en') assert.doesNotMatch(text, /\p{Script=Han}/u);
+      for (const label of [...labels, ...modes]) assert.equal(text.includes(label), kind === 'dual-monitor', label);
+    }
+  }
+});
+
+// Audit #1 regressions: DPI tolerance, takeover re-arm, typing is not sending, caret settle.
+test('audit: plain typing skips only the send category; submit, click and semantic keep it', () => {
+  const send = [{ somId: 1, name: 'Send', bounds: { x: 100, y: 40, width: 40, height: 20 } }];
+  const box = { ...plain, reason: 'Chat box next to Send' };
+  for (const a of [box, { ...box, x: 0.1, y: 0.5 }, { ...box, submit: false }, { ...plain, som_id: 1 }]) {
+    assert.equal(assessActionRisk(a, { uiaControls: send }).risk, 'low', JSON.stringify(a));
+  }
+  assert.equal(assessActionRisk({ ...box, submit: true }).category, 'send');
+  assert.equal(assessActionRisk({ ...plain, som_id: 1, submit: true }, { uiaControls: send }).category, 'send');
+  assert.equal(assessActionRisk({ type: 'click', reason: 'Send' }).category, 'send');
+  assert.equal(assessActionRisk({ type: 'semantic', target: 'Send' }).category, 'send');
+  for (const [reason, category] of [['Delete account confirmation', 'delete'], ['Pay now amount', 'payment'],
+    ['Change password field', 'security']]) {
+    for (const a of [{ ...plain, reason }, { ...plain, reason, x: 0.1, y: 0.5 }, { ...plain, reason, submit: false }]) {
+      assert.equal(assessActionRisk(a).category, category, reason);
+    }
+  }
+  assert.equal(assessActionRisk({ ...plain, text: 'please delete and send it' }).risk, 'low');
+  assert.equal(assessActionRisk({ ...box, x: 0.1, y: 0.5 }, { safetyMode: 'step-confirm' }).risk, 'high');
+});
+
+test('audit: coordinate UIA preflight keeps the text type, so a Send-labelled box types but never submits unconfirmed', async () => {
+  for (const kind of ['dual-monitor', 'deskdive']) {
+    const calls = [];
+    let controls = [{ somId: 1, name: 'Send message', bounds: { x: 100, y: 40, width: 40, height: 20 } }];
+    const actuator = { kind, observe: () => ({ bounds, image: { base64: 'AA==' }, envelope: { seq: 1 } }),
+      status: () => ({ state: 'ready', next_seq: calls.length + 1 }), act(action) { calls.push(action); return { ok: true }; } };
+    const orchestrator = new DesktopTaskOrchestrator({ actuator, uiaProvider: { observe: () => controls },
+      config: { actuator: { kind } } });
+    const typed = { ...plain, x: 0.1, y: 0.5 };
+    const run = action => orchestrator.actDirect({ actions: [action] });
+    assert.equal((await run(typed)).status, 'done', kind);
+    assert.equal(calls.length, kind === 'deskdive' ? 2 : 1);
+    const submitted = await run({ ...typed, submit: true });
+    assert.equal(submitted.status, 'needs_confirmation');
+    assert.equal(submitted.pendingConfirmation.category, 'send');
+    controls = [{ ...controls[0], name: 'Delete account' }];
+    assert.equal((await run(typed)).pendingConfirmation.category, 'delete');
+    assert.equal(calls.length, kind === 'deskdive' ? 2 : 1);
+  }
+});
+
+test('audit: Terra-grounded DeskDive focus click inherits its text submit flag', async () => {
+  const d = desktop('deskdive');
+  const box = { ...plain, reason: 'Message box beside the Send button' };
+  assert.equal((await d.run(box)).actionsExecuted, 2);
+  assert.deepEqual(d.calls.map(c => c.action.type), ['click', 'text']);
+  const blocked = await d.run({ ...box, submit: true });
+  assert.equal(blocked.status, 'needs_confirmation');
+  assert.equal(blocked.pendingConfirmation.category, 'send');
+  assert.equal(d.calls.length, 2);
+  const dual = desktop();
+  assert.equal((await dual.run({ ...box, x: 0.1, y: 0.5 })).actionsExecuted, 1);
+});
+
+test('audit: native Borrow tolerates 2px DPI jitter, settles the caret and re-arms takeover after a benign block', () => {
+  const src = readFileSync(cs, 'utf8');
+  const borrow = src.slice(src.indexOf('static object Borrow('), src.indexOf('static bool FocusInside('));
+  assert.doesNotMatch(borrow, /CursorPosition\(\) [!=]= /);
+  const text = borrow.slice(borrow.search(/if \(type == "text"\)\s*\{\s*var events/));
+  assert.match(text, /!NearPoint\(CursorPosition\(\), p, 2\)\) return pause\(true\);[\s\S]*Send\(events.ToArray\(\)\);/);
+  assert.match(text, /if \(submit\)[\s\S]*!NearPoint\(CursorPosition\(\), p, 2\)\) return pause\(true\);[\s\S]*KeyEvent\(13, 0, 0\)/);
+  assert.match(borrow, /finally \{ Send\(MouseEvent\(4, 0\)\); \}\s*(\/\/[^\n]*\s*)?Thread\.Sleep\(35\);\s*for \(int i = 0; i < 7 && !FocusInside/);
+  assert.ok(borrow.indexOf('Thread.Sleep(35)') < borrow.indexOf('KeyEvent(0, c, 4)'));
+  assert.match(borrow, /Func<bool, object> pause = cursor => \{ userPaused = true; return Pause\(cursor\); \};/);
+  assert.match(borrow, /moved = true;\s*synthetic = p;/);
+  assert.match(borrow, /if \(!restoreCursor\)\s*\{\s*parkedArea = area;[\s\S]*Point\? expected = completed && type == "drag" \? \(Point\?\)to : moved \? synthetic : entry;\s*lastSyntheticCursor = Rearm\(CursorPosition\(\), expected, area, Held\(\), userPaused\);/);
+  assert.match(borrow, /completed = true;\s*\}\s*finally/);
+});
+
+test('audit: PowerShell 5.1 Rearm adopts only an unmoved, unheld, unpaused parked cursor', { skip: process.platform !== 'win32' }, () => {
+  const refs = 'System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes,WindowsBase';
+  const script = `$ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName ${refs}
+    Add-Type -Path $env:SKYWING_CS -ReferencedAssemblies ${refs}
+    $b = [Drawing.Rectangle]::new(100,0,100,100)
+    $p = [Drawing.Point]::new(105,50)
+    $j = [Drawing.Point]::new(107,48)
+    function Probe($c, $s, $h, $u) { $r = [SkywingNative]::Rearm($c, $s, $b, $h, $u); if ($null -eq $r) { 'none' } else { "$($r.X),$($r.Y)" } }
+    ConvertTo-Json -Compress @(
+      (Probe $j $p $false $false),
+      (Probe $p $p $false $true),
+      (Probe $p $p $true $false),
+      (Probe ([Drawing.Point]::new(140,50)) $p $false $false),
+      (Probe ([Drawing.Point]::new(50,50)) ([Drawing.Point]::new(50,50)) $false $false),
+      (Probe $p $null $false $false))`;
+  const result = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...process.env, SKYWING_CS: cs }, windowsHide: true, encoding: 'utf8', timeout: 60000,
+  });
+  assert.deepEqual(JSON.parse(result), ['107,48', 'none', 'none', 'none', 'none', 'none']);
+});

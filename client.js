@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
       brainTitle: '视觉小脑', brainDesc: '看屏幕并决定下一步动作的模型。选一个支持图像输入的渠道与模型。',
       actuatorTitle: '执行器与屏幕', actuatorDesc: '动作如何落到桌面，以及操作哪一块屏幕。',
       actuatorMode: '执行器模式', singleMode: 'DeskDive（单光标默认）', dualMode: '副屏双光标领地（原生无焦点 + 瞬借瞬还）',
-      fallback: '顽固控件兜底策略', borrow: '智能瞬借瞬还（推荐）', focusless: '绝对零打扰（仅后台）',
+      fallback: '顽固控件兜底策略', borrow: '无感瞬借', keepFocus: '焦点驻留', takeover: '接管鼠标', focusless: '纯无焦点',
       virtualCursor: '显示副屏 AI 虚拟光标', pauseOnCursorEnter: '物理鼠标进入副屏自动暂停',
       autoMonitor: '自动（全桌面 / 副屏）', primaryMonitor: '主屏', secondaryMonitor: '副屏', screens: '检测到的屏幕',
       cursorPause: '副屏领地状态', cursorInside: '物理鼠标在副屏，已暂停', cursorOutside: '未因鼠标暂停',
@@ -69,7 +69,7 @@ window.__ModuleLoader__.load({
       brainTitle: 'Vision sub-brain', brainDesc: 'The model that reads the screen and decides the next action. Pick a provider and model with image input.',
       actuatorTitle: 'Actuator & displays', actuatorDesc: 'How actions reach the desktop, and which display they target.',
       actuatorMode: 'Actuator mode', singleMode: 'DeskDive (single cursor, default)', dualMode: 'Secondary display (native background + flash borrow)',
-      fallback: 'Fallback for unsupported controls', borrow: 'Flash borrow and restore (recommended)', focusless: 'Background only',
+      fallback: 'Fallback for unsupported controls', borrow: 'Flash-borrow', keepFocus: 'Keep focus', takeover: 'Takeover', focusless: 'Focusless',
       virtualCursor: 'Show virtual AI cursor', pauseOnCursorEnter: 'Pause when the physical cursor enters the secondary display',
       autoMonitor: 'Automatic (full desktop / secondary)', primaryMonitor: 'Primary', secondaryMonitor: 'Secondary', screens: 'Detected monitors',
       cursorPause: 'Cursor territory', cursorInside: 'Paused: physical cursor on secondary display', cursorOutside: 'No cursor pause',
@@ -332,6 +332,10 @@ window.__ModuleLoader__.load({
     const options = (prefix, ids) => ids.map(id => ({ id, name: t(prefix + id) }));
     const routes = () => [{ id: 'realtime_butler', name: t('route_realtime_butler') }, { id: 'vision_stream', name: t('routeVision') },
       ...options('route_', ['conversation', 'direct_subbrain', 'escort_only'])];
+    const controlModes = () => [
+      { id: 'flash-borrow', name: t('borrow') }, { id: 'keep-focus', name: t('keepFocus') },
+      { id: 'takeover', name: t('takeover') }, { id: 'focusless-only', name: t('focusless') },
+    ];
     const targetingOptions = () => [{ id: 'terra', name: t('aimTerra') }, { id: 'direct', name: t('aimDirect') }];
     const fpsOptions = [0.5, 1, 2].map(id => ({ id, name: id + ' FPS' }));
     const optionValue = (key, value) => key === 'videoFps' ? Number(value) : value;
@@ -531,6 +535,7 @@ window.__ModuleLoader__.load({
           })().catch(failed);
           return;
         }
+        if (type === 'actuator') return update({ actuator: e });
         if (type === 'autopilot') update({ autopilot: e });
         if (type === 'vision') update({ vision: e });
         if (type === 'desktop') update({ running: e.running });
@@ -568,7 +573,7 @@ window.__ModuleLoader__.load({
         stream = new EventSource(originBase() + API + 'events' + query, { withCredentials: true });
         stream.onopen = () => { connected = true; update({ error: '' }); for (const finish of [...opened]) finish(true); };
         stream.onerror = () => { connected = false; if (snapshot.lock.locked) update({ error: t('reconnecting') }); };
-        for (const type of ['lock', 'state', 'desktop', 'vision', 'autopilot', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'main_brain_bg', 'main_brain_dispatch', 'tts_audio']) {
+        for (const type of ['lock', 'state', 'desktop', 'actuator', 'vision', 'autopilot', 'transcript', 'utterance', 'audio_delta', 'barge_in', 'action', 'main_turn', 'main_brain_bg', 'main_brain_dispatch', 'tts_audio']) {
           stream.addEventListener(type, event => receive(type, JSON.parse(event.data)));
         }
       }
@@ -613,6 +618,7 @@ window.__ModuleLoader__.load({
         },
         start, open, togglePause, beginHold, endHold, release: () => stop(), emergency: () => stop(true),
         stopPilot: () => api('autopilot/stop' + lease(snapshot.lock), {}).catch(failed),
+        mode: fallbackMode => api('config' + lease(snapshot.lock), { actuator: { fallbackMode } }).catch(failed),
         options: patch => { unlockAudio(); return api('lock/options' + lease(snapshot.lock), patch).catch(failed); },
       };
     })();
@@ -625,7 +631,7 @@ window.__ModuleLoader__.load({
     function Panel({ t, standalone = false }) {
       const [tab, setTab] = useState('desktop'), [data, setData] = useState(), [patch, setPatch] = useState({});
       const [secrets, setSecrets] = useState({ dashscope: '', gemini: '', mimo: '' }), [notice, notify] = useState(''), [status, setStatus] = useState({});
-      const { state, entries, lock, error } = useRuntime();
+      const { state, entries, lock, error, actuator } = useRuntime();
       const [utterance, setUtterance] = useState('');
       const feed = useRef();
       const dirty = Object.values(secrets).some(Boolean) || !!Object.keys(patch).length;
@@ -649,7 +655,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'hero-text' }, h('h2', null, t('nav')), h('p', null, t('tagline'))), actions);
       if (!data) return h('section', { className: root }, h('style', null, css), hero(),
         h('p', { className: 'notice', role: 'status' }, notice || t('loading'), ' ', notice && button(t('retry'), load)));
-      const value = (group, key) => patch[group]?.[key] ?? data.config[group]?.[key] ?? '';
+      const value = (group, key) => patch[group]?.[key] ?? (group === 'actuator' ? actuator?.[key] : undefined) ?? data.config[group]?.[key] ?? '';
       const dual = value('actuator', 'kind') === 'dual-monitor';
       const screens = (data.monitors ?? []).map(({ id, primary, bounds }) => ({
         id, name: id + ' · ' + t(primary ? 'primaryMonitor' : 'secondaryMonitor') + ' · ' + bounds.width + '×' + bounds.height,
@@ -680,7 +686,7 @@ window.__ModuleLoader__.load({
       const reset = () => { setPatch({}); setSecrets({ dashscope: '', gemini: '', mimo: '' }); notify(''); };
       const save = async () => {
         try {
-          const body = { config: patch };
+          const body = { config: patch, ...(patch.actuator && lock.locked && { tabId: TAB_ID }) };
           if (secrets.dashscope.trim()) body.dashscopeApiKey = secrets.dashscope.trim();
           if (secrets.gemini.trim()) body.geminiApiKey = secrets.gemini.trim();
           if (secrets.mimo.trim()) body.mimoApiKey = secrets.mimo.trim();
@@ -725,9 +731,7 @@ window.__ModuleLoader__.load({
           field('actuatorMode', 'actuator', 'kind', modes),
           field('monitor', 'actuator', 'defaultMonitorId', [{ id: '', name: t('autoMonitor') },
             ...(screens.length ? screens : ['\\\\.\\DISPLAY1', '\\\\.\\DISPLAY2'])]),
-          dual && field('fallback', 'actuator', 'fallbackMode', [
-            { id: 'flash-borrow', name: t('borrow') }, { id: 'focusless-only', name: t('focusless') },
-          ]),
+          dual && field('fallback', 'actuator', 'fallbackMode', controlModes()),
           !dual && field('path', 'actuator', 'binaryPath'),
           h('div', { className: 'checks' }, toggle('uia', 'uia', 'enabled'),
             dual && toggle('virtualCursor', 'actuator', 'virtualCursor'), dual && toggle('pauseOnCursorEnter', 'actuator', 'pauseOnCursorEnter'))),
@@ -805,7 +809,7 @@ window.__ModuleLoader__.load({
     }
     // Composer dock. Row 1: status, bound session, pause and exit. Row 2: live options and the subtitle.
     function Dock({ sessionId }) {
-      const { lock, state, main, background, playing, running, holding, subtitle, error, vision, autopilot } = useRuntime();
+      const { lock, state, main, background, playing, running, holding, subtitle, error, vision, autopilot, actuator } = useRuntime();
       if (!lock.locked) return null;
       const disabled = !owns(lock);
       const busy = running || state === 'executing';
@@ -829,6 +833,9 @@ window.__ModuleLoader__.load({
             t('pilotStep').replace('{step}', autopilot.maxSteps > 0 ? autopilot.step + '/' + autopilot.maxSteps : String(autopilot.step))),
           piloting && h('button', { type: 'button', disabled, className: 'danger', onClick: skywingTabRuntime.stopPilot }, t('stopPilot'))),
         h('div', { className: 'row' }, select('routeMode', t('routeLabel'), routes()), select('speechOutputMode', t('mouthLabel'), mouths()),
+          actuator?.kind === 'dual-monitor' && h('select', { value: actuator.fallbackMode, disabled,
+            title: t('fallback'), 'aria-label': t('fallback'), onChange: e => skywingTabRuntime.mode(e.target.value) },
+            ...controlModes().map(o => h('option', { key: o.id, value: o.id }, o.name))),
           voiced && select('inputMode', t('inputMode'), inputs()),
           voiced && select('bargeInMode', t('bargeInMode'), interruptions()),
           voiced && (lock.inputMode === 'hold'

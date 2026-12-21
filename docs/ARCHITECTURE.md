@@ -73,10 +73,39 @@ least intrusive route that the target accepts:
 
 1. UI Automation patterns (invoke, toggle, select, set value),
 2. posted window messages, skipped for hosts known to ignore them,
-3. *flash borrow*: move the real pointer or focus, act, and put both back.
+3. *borrow*: move the real pointer or focus, act, and put them back according to the control
+   mode.
 
 On a multi-display desktop the primary display is read-only. The physical pointer entering
 the secondary display pauses work and hides the virtual cursor.
+
+**Control modes.** `actuator.fallbackMode` is one of `flash-borrow` (default: return the
+pointer and restore the foreground window), `keep-focus` (return the pointer, keep the target
+in the foreground), `takeover` (leave the pointer parked, keep focus) and `focusless-only`
+(stages 1 and 2 only; drags, chords, holds and atomic text are blocked). The web API validates
+the mode against `FALLBACK_MODES`, applies it with `actuator.configure()` and broadcasts an
+`actuator` event; the dock's switcher posts it with the lease, so a cached stream frame is
+acted on under the new policy and only the controlling tab may change it while leased.
+`SwitchingActuator.configure()` forwards the mode immediately; leaving `takeover` sends a
+`hide` that clears the parked point.
+
+**Takeover cursor guard.** Only the command thread owns `lastSyntheticCursor` and
+`parkedArea`. `Interrupted()` pauses when any mouse button is held (left, right, middle, X1,
+X2) or when the pointer is inside the territory but not `Parked()`: within 6 px of the last
+point the worker set, inside the same territory. `Borrow()` tracks every point it sets
+(`moved`, each drag step, the drag end once `completed`) and a `pause` wrapper that marks
+`userPaused`. Its `finally` calls `Rearm()`, which re-arms the current position only if it is
+still parked and the run was not paused by the user, so a benign `Block(...)` keeps takeover
+usable while a displaced pointer or held button is never adopted. `Snapshot()` reports
+`parked` and `held`, and the JS status check applies the same rule.
+
+**Atomic text.** `text` with `x`/`y` (or a Terra-grounded `reason`) is sent with
+`clickFirst`, and `submit` adds Enter. UIA value writes and `WM_CHAR` cannot do both, so the
+worker borrows: it clicks when the target is not already focused, waits 35 ms for the caret,
+polls `FocusInside()` (focus anywhere within the target's top-level window), types with
+`KEYEVENTF_UNICODE`, and re-checks focus, hit-test, held buttons and the pointer (2 px
+tolerance for mixed-DPI layouts) before the characters and again before Enter. DeskDive gets
+the same request as separate click, text and Enter steps.
 
 `SwitchingActuator` selects between the two at observation boundaries only, never between a
 status check and an action. A stop halts the task in flight; it is not a latch, and the next
@@ -152,8 +181,9 @@ safety preflight, and the actuator state is re-read: a scene change while the mo
 thinking returns `interrupted` instead of moving the point onto a new picture. The voice
 adapter reads `visionTargeting` from the live session lock on every call, so
 `/lock/options` switches between Terra and `direct` on the next `fast_act` without touching
-the socket. Direct mode, `move`, `scroll`, `key`, `text` and clicks without a named target
-keep their own coordinates.
+the socket. Direct mode, `move`, `scroll`, `key`, untargeted `text` and clicks without a
+named target keep their own coordinates; `text` with a `reason` or coordinate hint is
+grounded like a click.
 
 **Autopilot loop.** `start_autopilot(goal, max_steps?)` (offered only on this route and only
 when the orchestrator can act) turns the turn-based model into a continuous assistant. The
@@ -188,10 +218,11 @@ those three sources reach the badge, and virtual `move` and `semantic` cursors c
 `StringFormat.GenericTypographic` copy, and offscreen previews leave the GDI handle count
 unchanged.
 
-**Held keys.** A `key` action may carry `hold_ms` (0–5000). Only the native worker in flash
-borrow mode implements it: window messages cannot hold a key, so that path is skipped, and
-background-only mode and DeskDive report `blocked`. The worker takes focus, gives the pointer
-back, sends key-down, and polls about every 25 ms against a monotonic clock. It sends key-up
+**Held keys.** A `key` action may carry `hold_ms` (0–5000). Only the native worker in a
+borrowing mode (`flash-borrow`, `keep-focus`, `takeover`) implements it: window messages
+cannot hold a key, so that path is skipped, and focusless mode and DeskDive report `blocked`.
+The worker takes focus, gives the pointer back (or, in takeover, watches the parked pointer),
+sends key-down, and polls about every 25 ms against a monotonic clock. It sends key-up
 in reverse order from a `finally` block when the time is up, the pointer enters the
 territory, focus leaves the target window, or the hold is cancelled. Cancellation is
 cooperative. PowerShell dispatch is synchronous, so a reader thread keeps consuming the pipe

@@ -26,7 +26,11 @@ when a click or semantic action targets a control whose label suggests deleting,
 paying or changing security settings, and for Shift+Delete, Alt+F4, and Ctrl+Enter in a mail
 or messaging window. A coordinate click over a labelled control is checked like a click on
 that control. The whole batch is held, not just the risky action. Tools called by a model
-can never set the confirmation flag.
+can never set the confirmation flag. Plain typing (`text` without `submit`) skips only the
+send category, because a chat box sits next to its Send button; delete, payment and security
+labels still hold it, and `text` with `submit: true` is checked for every category, including
+the label of a control under its coordinates. A DeskDive focus click expanded from a `text`
+action is assessed as that text action.
 
 **One task, one owner.** A mutex admits one desktop task at a time. While a conversation
 holds the session lock, tool calls from any other conversation are refused, and a paused
@@ -38,11 +42,16 @@ refuse it.
 
 **Secondary-display territory.** In native mode the primary display is read-only on a
 multi-display desktop, points outside the target display are rejected before any input, and
-the physical pointer entering that display pauses work.
+the physical pointer entering that display pauses work. In `takeover` mode the pointer stays
+parked on the secondary display, but the worker trusts only the point it set itself (6 px):
+a pointer moved by the user, or any held mouse button, pauses work and is never adopted as
+the AI's position. Changing the control mode while leased requires the controlling tab.
 
 **Stopping.** Stop and release, a spoken stop command, pausing, closing the owning tab and
 plugin shutdown all abort the task in flight and stop the actuator. Borrowed pointer position
-is always given back; borrowed focus is restored when Windows allows it.
+is always given back in `flash-borrow` and `keep-focus`; borrowed focus is restored in
+`flash-borrow` when Windows allows it. `takeover` deliberately keeps both, and a stop clears
+its parked point.
 
 **Live frames stop with the session.** On the `vision_stream` route, frames flow only while
 the lock is held and unpaused and the voice socket is live. Pause, exit, a route switch, a
@@ -123,6 +132,9 @@ global proxy agent.
   click. A model that omits or misstates the reason can click a destructive button without a
   prompt. Use `step-confirm`, which holds every `fast_act`, or another route for anything
   irreversible.
+- **Takeover and keep-focus change your desktop on purpose.** Keep-focus leaves the target
+  window in the foreground; takeover also leaves the pointer on the secondary display. Use
+  `flash-borrow` or `focusless-only` when you work in parallel on the primary display.
 - **Autopilot acts without asking between pulses.** Each step is still checked like any
   `fast_act`, but nobody approves the next step. Stay at the screen, keep the step limit low
   for unfamiliar content, and speak, type or press **Stop autopilot** to take over.

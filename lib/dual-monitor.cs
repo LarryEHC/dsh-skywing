@@ -210,13 +210,45 @@ public static class SkywingNative
     return p;
   }
 
+  // Only the command thread owns the parked cursor; overlay visibility is independent.
+  static Point? lastSyntheticCursor;
+  static Rectangle parkedArea;
+
+  public static bool Parked(Point cursor, Point? synthetic, Rectangle area, bool held)
+  {
+    return !held && area.Contains(cursor) && synthetic.HasValue && NearPoint(cursor, synthetic.Value, 6);
+  }
+
+  // Takeover leaves the cursor parked after success or a benign block. Re-arm only where this
+  // worker last put it: never after a user pause, a displaced cursor or a held mouse button.
+  public static Point? Rearm(Point cursor, Point? synthetic, Rectangle area, bool held, bool userPaused)
+  {
+    return !userPaused && Parked(cursor, synthetic, area, held) ? cursor : (Point?)null;
+  }
+
+  static bool IsParked(Point cursor, bool held)
+  {
+    if (Parked(cursor, lastSyntheticCursor, parkedArea, held)) return true;
+    lastSyntheticCursor = null;
+    return false;
+  }
+
+  static bool Interrupted(Rectangle area, bool guard, string mode, Point cursor)
+  {
+    if (mode != "takeover" || area != parkedArea) lastSyntheticCursor = null;
+    bool held = mode == "takeover" && Held();
+    bool parked = IsParked(cursor, held);
+    return guard && (held || (area.Contains(cursor) && !parked));
+  }
+
   public static object Snapshot()
   {
     var monitors = Displays().ConvertAll(i => (object)new { id = i.name, primary = (i.flags & 1) != 0, bounds = i.bounds.Json, workArea = i.work.Json });
     Point p = CursorPosition();
+    bool held = Held();
     return new
     {
-      monitors,
+      monitors, held, parked = IsParked(p, held),
       cursor = new
       {
         x = p.X,
@@ -383,9 +415,14 @@ public static class SkywingNative
 
   public static object Capture(string id, int x, int y, int w, int h, int maxW, int maxH, bool guard, bool grid = false)
   {
+    return Capture(id, x, y, w, h, maxW, maxH, "flash-borrow", guard, grid);
+  }
+
+  public static object Capture(string id, int x, int y, int w, int h, int maxW, int maxH, string mode, bool guard, bool grid)
+  {
     var area = new Rectangle(x, y, w, h);
     Verify(id, area, false);
-    bool pausedByCursor = guard && area.Contains(CursorPosition());
+    bool pausedByCursor = Interrupted(area, guard, mode, CursorPosition());
     if (pausedByCursor)
       Hide();
     double scale = Math.Min(1, Math.Min((double)maxW / w, (double)maxH / h));
@@ -720,6 +757,12 @@ public static class SkywingNative
 
   public static void Hide()
   {
+    lastSyntheticCursor = null;
+    HideOverlay();
+  }
+
+  public static void HideOverlay()
+  {
     if (overlay != null)
       overlay.Invoke(new Action(overlay.Hide));
   }
@@ -732,7 +775,8 @@ public static class SkywingNative
       object pattern;
       if (e == null || !e.Current.IsEnabled || e.Current.IsPassword || !e.Current.BoundingRectangle.Contains(p.X, p.Y))
         return false;
-      if (guard && area.Contains(CursorPosition()))
+      Point cursor = CursorPosition();
+      if (guard && area.Contains(cursor) && !IsParked(cursor, Held()))
         return false;
       if (type == "text")
       {
@@ -926,7 +970,7 @@ public static class SkywingNative
 
   static bool Held()
   {
-    return GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0;
+    return GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 || GetAsyncKeyState(4) < 0 || GetAsyncKeyState(5) < 0 || GetAsyncKeyState(6) < 0;
   }
 
   static object Pause(bool cursor)
@@ -995,46 +1039,65 @@ public static class SkywingNative
     return moved && NearPoint(landed, target, 2);
   }
 
-  static object Borrow(bool show, string id, Rectangle area, bool guard, IntPtr hwnd, Point p, Point to, string type, string button, int count, int delta, string text, int[] keys, int holdMs = 0, string sourceLabel = "")
+  static object Borrow(bool show, string id, Rectangle area, bool guard, IntPtr hwnd, Point p, Point to, string type, string button, int count, int delta, string text, int[] keys, int holdMs = 0, string sourceLabel = "", string mode = "flash-borrow", bool submit = false, bool clickFirst = false)
   {
-    for (int i = 0; i < 15 && Held(); i++)
+    bool restoreCursor = mode != "takeover";
+    bool restoreFocus = mode == "flash-borrow";
+    for (int i = 0; restoreCursor && i < 15 && Held(); i++)
       Thread.Sleep(20);
-    if (Held())
-      return Pause(false);
     Verify(id, area, true);
     Point prev = CursorPosition();
-    if (guard && area.Contains(prev))
+    if (Interrupted(area, guard, mode, prev))
       return Pause(true);
     IntPtr fg = GetForegroundWindow(), root = GetAncestor(hwnd, 2);
     if (Held())
-      return Pause(false);
+    {
+      lastSyntheticCursor = null;
+      return Pause(!restoreCursor && guard);
+    }
     if (root == IntPtr.Zero || WindowFromPoint(p) != hwnd)
       return Block("Target changed");
-    bool focusRestored = true, returnedCursor = false;
+    bool focusRestored = true, returnedCursor = false, completed = false, moved = false, userPaused = false;
+    // Seeded with the parked point we entered on (takeover only), then every point this worker sets.
+    Point? entry = lastSyntheticCursor, synthetic = entry;
+    Func<bool, object> pause = cursor => { userPaused = true; return Pause(cursor); };
+    lastSyntheticCursor = null;
     try
     {
       // Adopt the landed point: every later check compares against where the cursor really is.
       if (!MoveCursorTo(p, out p) || !area.Contains(p))
         return Block("Cursor unavailable");
+      moved = true;
+      synthetic = p;
       if (type == "key" || type == "text")
       {
-        // SetForegroundWindow can legitimately be denied. Never inject a
-        // chord into the user's foreground window when that happens.
-        if (GetForegroundWindow() != root)
+        if (!clickFirst && GetForegroundWindow() != root)
           SetForegroundWindow(root);
-        var info = new GuiInfo
+        if (type == "text")
         {
-          size = Marshal.SizeOf(typeof(GuiInfo))
-        };
-        int owner;
-        uint thread = GetWindowThreadProcessId(root, out owner);
-        // Foreground must be the target's own top-level window, never the
-        // user's. Modern hosts keep focus on root or a sibling child rather
-        // than on the render HWND WindowFromPoint returned, so accept any
-        // focus inside the same top-level window.
-        if (GetForegroundWindow() != root || thread == 0 || !GetGUIThreadInfo(thread, ref info) || !SameTopLevel(info.focus, hwnd, root))
-          return Block("Target does not own keyboard focus");
-        if (GetForegroundWindow() != root || CursorPosition() != p)
+          bool needClick = clickFirst || GetForegroundWindow() != root || !FocusInside(root, hwnd);
+          if (needClick)
+          {
+            if (!NearPoint(CursorPosition(), p, 2) || !SameTopLevel(WindowFromPoint(p), hwnd, root))
+              return Block("Click target changed");
+            if (!area.Contains(CursorPosition()) || Held()) return pause(true);
+            Send(MouseEvent(2, 0));
+            try { Thread.Sleep(28); }
+            finally { Send(MouseEvent(4, 0)); }
+            // Chromium, Electron and WeChat activate the window first and the input caret a beat later.
+            Thread.Sleep(35);
+            for (int i = 0; i < 7 && !FocusInside(root, hwnd); i++) Thread.Sleep(20);
+          }
+        }
+        else
+        {
+          for (int i = 0; i < 4 && !FocusInside(root, hwnd); i++) Thread.Sleep(15);
+        }
+        if (GetForegroundWindow() != root || !FocusInside(root, hwnd))
+          return Block(type == "key" ? "Target does not own keyboard focus (switch to keep-focus or takeover mode for standalone keys)" : "Target does not own keyboard focus");
+        if (!restoreCursor && guard && !Parked(CursorPosition(), p, area, Held())) return pause(true);
+        // Mixed-DPI layouts and post-click snapping jitter the cursor by 1-2 px.
+        if (GetForegroundWindow() != root || !NearPoint(CursorPosition(), p, 2))
           return Block("Target changed");
         if (type == "text")
         {
@@ -1044,24 +1107,39 @@ public static class SkywingNative
             events.Add(KeyEvent(0, c, 4));
             events.Add(KeyEvent(0, c, 6));
           }
-          if (GetForegroundWindow() != root || CursorPosition() != p)
-            return Block("Target changed");
+          Verify(id, area, true);
+          if (!FocusInside(root, hwnd) || !SameTopLevel(WindowFromPoint(p), hwnd, root)) return Block("Target changed");
+          if (Held() || !NearPoint(CursorPosition(), p, 2)) return pause(true);
+          if (GetForegroundWindow() != root) return Block("Target does not own keyboard focus");
           Send(events.ToArray());
+          if (submit)
+          {
+            Thread.Sleep(25);
+            Verify(id, area, true);
+            if (Held() || !NearPoint(CursorPosition(), p, 2)) return pause(true);
+            if (!SameTopLevel(WindowFromPoint(p), hwnd, root) || !FocusInside(root, hwnd) || GetForegroundWindow() != root)
+              return Block("Target does not own keyboard focus");
+            Send(KeyEvent(13, 0, 0), KeyEvent(13, 0, 2));
+          }
         }
         else
         {
           // Give back the borrowed cursor before monitoring user entry. Otherwise
           // our own synthetic position inside the territory would cancel every hold.
-          if (holdMs > 0 && (!SetCursorPos(prev.X, prev.Y) || CursorPosition() != prev))
+          if (restoreCursor && holdMs > 0 && (!SetCursorPos(prev.X, prev.Y) || !NearPoint(CursorPosition(), prev, 2)))
             return Block("Cursor unavailable");
-          returnedCursor = holdMs > 0;
-          if (returnedCursor && commandEpoch != cancelEpoch)
+          returnedCursor = restoreCursor && holdMs > 0;
+          if (holdMs > 0 && commandEpoch != cancelEpoch)
             return Block("Key hold cancelled");
           Input[] downEvents = Array.ConvertAll(keys, key => KeyEvent(key, 0, 0));
           Input[] upEvents = Array.ConvertAll(keys, key => KeyEvent(key, 0, 2));
           Array.Reverse(upEvents);
-          if (GetForegroundWindow() != root || (holdMs > 0 && guard && area.Contains(CursorPosition())))
-            return Block("Target changed");
+          // During a hold the standard guard watches for entry, the takeover guard for displacement.
+          bool watchParked = !restoreCursor && guard;
+          guard = restoreCursor && guard;
+          if (returnedCursor && guard && area.Contains(CursorPosition())) return pause(true);
+          if (watchParked && !Parked(CursorPosition(), p, area, Held())) return pause(true);
+          if (!FocusInside(root, hwnd) || GetForegroundWindow() != root) return Block("Target changed");
           try
           {
             Send(downEvents);
@@ -1071,7 +1149,8 @@ public static class SkywingNative
             {
               Thread.Sleep(Math.Min(remaining, 25));
               if ((guard && area.Contains(CursorPosition())) || GetForegroundWindow() != root)
-                return Pause(guard && area.Contains(CursorPosition()));
+                return pause(guard && area.Contains(CursorPosition()));
+              if (watchParked && !Parked(CursorPosition(), p, area, Held())) return pause(true);
               if (commandEpoch != cancelEpoch)
                 return Block("Key hold cancelled");
             }
@@ -1079,19 +1158,25 @@ public static class SkywingNative
           finally
           {
             Send(upEvents);
+            guard = guard || watchParked;
           }
         }
       }
       else if (type == "drag")
       {
+        if (!area.Contains(CursorPosition()) || Held() || !NearPoint(CursorPosition(), p, 2)) return pause(true);
         Send(MouseEvent(2, 0));
         try
         {
+          Point previous = p;
           for (int i = 1; i <= 12; i++)
           {
             int x = p.X + (to.X - p.X) * i / 12, y = p.Y + (to.Y - p.Y) * i / 12;
-            if (!SetCursorPos(x, y))
+            if (!restoreCursor && guard && !Parked(CursorPosition(), previous, area, false)) return pause(true);
+            previous = new Point(x, y);
+            if (!area.Contains(previous) || !SetCursorPos(x, y))
               throw new Exception("Drag failed");
+            synthetic = previous;
             Thread.Sleep(4);
           }
         }
@@ -1110,8 +1195,10 @@ public static class SkywingNative
         Thread.Sleep(12);
         for (int i = 0; i < count; i++)
         {
+          if (!restoreCursor && guard && !Parked(CursorPosition(), p, area, Held())) return pause(true);
           if (!NearPoint(CursorPosition(), p, 2) || !SameTopLevel(WindowFromPoint(p), hwnd, root))
             return Block("Click target changed");
+          if (!area.Contains(CursorPosition()) || Held()) return pause(true);
           Send(MouseEvent(down, 0));
           try
           {
@@ -1126,20 +1213,29 @@ public static class SkywingNative
       }
       else
         return Block("Unsupported action");
+      completed = true;
     }
     finally
     {
-      // The cursor must always be given back. Foreground is best-effort: the
-      // foreground lock may deny a background process, and the user's window
-      // may legitimately have closed or changed meanwhile.
-      if (!returnedCursor)
+      // Strict return unless takeover was requested. Never adopt a user's new position.
+      // A benign block (target or focus changed) still leaves our cursor parked: re-arm it,
+      // or the next capture would mistake it for the user and latch pausedByCursor.
+      if (!restoreCursor)
+      {
+        parkedArea = area;
+        // Where this worker last put the cursor: the drag end once completed, the landed target
+        // (or last drag step) once moved, otherwise the parked point it entered on.
+        Point? expected = completed && type == "drag" ? (Point?)to : moved ? synthetic : entry;
+        lastSyntheticCursor = Rearm(CursorPosition(), expected, area, Held(), userPaused);
+      }
+      if (restoreCursor && !returnedCursor)
       {
         bool restored = SetCursorPos(prev.X, prev.Y);
         if (!restored)
           throw new Exception("Cursor restoration failed; inspect desktop");
       }
       // Do not undo a user's own focus change during a sustained key press.
-      if (!returnedCursor || GetForegroundWindow() == root)
+      if (restoreFocus && (!returnedCursor || GetForegroundWindow() == root))
       {
         if (fg != IntPtr.Zero && GetForegroundWindow() != fg)
           SetForegroundWindow(fg);
@@ -1149,19 +1245,33 @@ public static class SkywingNative
 
     if (show && (!guard || !area.Contains(CursorPosition())))
       Show(type == "click" ? p : to, type, area, guard, sourceLabel);
+    if (!restoreCursor && guard && !lastSyntheticCursor.HasValue) return Pause(true);
+    if (!restoreFocus) return Ok(mode, focusRestored);
     return Ok("flash-borrow", focusRestored);
   }
 
-  public static object Act(string id, int x, int y, int w, int h, bool guard, bool show, bool borrow, string type, int px, int py, int tx, int ty, string button, int count, int delta, string text, string[] chord, string intent, int holdMs = 0, string sourceLabel = "")
+  // Chromium may focus a sibling of the render HWND; require the same foreground root.
+  static bool FocusInside(IntPtr root, IntPtr hwnd)
+  {
+    var info = new GuiInfo { size = Marshal.SizeOf(typeof(GuiInfo)) };
+    int owner;
+    uint thread = GetWindowThreadProcessId(root, out owner);
+    if (GetForegroundWindow() != root || thread == 0 || !GetGUIThreadInfo(thread, ref info) || !SameTopLevel(info.focus, hwnd, root))
+      return false;
+    return true;
+  }
+
+  public static object Act(string id, int x, int y, int w, int h, bool guard, bool show, bool borrow, string type, int px, int py, int tx, int ty, string button, int count, int delta, string text, string[] chord, string intent, int holdMs = 0, string sourceLabel = "", string mode = "flash-borrow", bool submit = false, bool clickFirst = false)
   {
     var area = new Rectangle(x, y, w, h);
     var p = new Point(px, py);
     var to = new Point(tx, ty);
-    Hide();
+    HideOverlay();
+    borrow = borrow && (mode == "flash-borrow" || mode == "keep-focus" || mode == "takeover");
     Verify(id, area, true);
     if (!area.Contains(p) || !area.Contains(to))
       return Block("Outside monitor territory");
-    if (guard && area.Contains(CursorPosition()))
+    if (Interrupted(area, guard, mode, CursorPosition()))
       return Pause(true);
     object result;
     if (type == "move" || type == "semantic")
@@ -1182,6 +1292,13 @@ public static class SkywingNative
       // an Invoke there "succeeds" without clicking anything. Send real input to those hosts.
       bool ignoresPost = IgnoresPostedInput(ClassOf(hwnd)) || IgnoresPostedInput(ClassOf(GetAncestor(hwnd, 2)));
       bool uiaClick = type == "click" && count == 1 && (String.IsNullOrEmpty(button) || button == "left") && !ignoresPost;
+      // A UIA value write or WM_CHAR cannot perform an atomic click + type + Enter.
+      // Preserve the legacy background-only attempt for plain focusless text.
+      if (type == "text" && (ignoresPost || clickFirst || submit) && (borrow || clickFirst || submit))
+      {
+        if (!borrow) return Block("Control requires focus or physical cursor (focusless-only mode)");
+        return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys, holdMs, sourceLabel, mode, submit, clickFirst);
+      }
       if ((type == "text" || uiaClick) && Uia(p, type, text, area, guard))
       {
         result = Ok("uia");
@@ -1189,7 +1306,7 @@ public static class SkywingNative
       }
       else
       {
-        if (guard && area.Contains(CursorPosition()))
+        if (Interrupted(area, guard, mode, CursorPosition()))
           return Pause(true);
         if (WindowFromPoint(p) != hwnd)
           return Block("Target changed");
@@ -1203,7 +1320,7 @@ public static class SkywingNative
         else if (!borrow)
           return Block("Control requires focus or physical cursor (focusless-only mode)");
         else
-          return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys, holdMs, sourceLabel);
+          return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys, holdMs, sourceLabel, mode, submit, clickFirst);
       }
     }
 

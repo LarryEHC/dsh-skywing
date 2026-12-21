@@ -56,8 +56,9 @@ test('flash-borrow keys require the target foreground and focus inside the same 
   assert.match(borrow, /GetWindowThreadProcessId\(root, out owner\)/);
   assert.match(borrow, /GetForegroundWindow\(\) != root \|\| thread == 0 \|\| !GetGUIThreadInfo\(thread, ref info\) \|\| !SameTopLevel\(info\.focus, hwnd, root\)/);
   assert.doesNotMatch(borrow, /GetGUIThreadInfo\(0,/);
-  // Re-checked right before SendInput.
-  assert.match(borrow, /if \(GetForegroundWindow\(\) != root \|\| CursorPosition\(\) != p\)\s+return Block/);
+  // Re-checked right before SendInput, within the 2px mixed-DPI tolerance (Audit #1) and never strictly.
+  assert.match(borrow, /if \(GetForegroundWindow\(\) != root \|\| !NearPoint\(CursorPosition\(\), p, 2\)\)\s+return Block/);
+  assert.doesNotMatch(borrow, /CursorPosition\(\) != p\b/);
 });
 
 test('posted input skips hosts that ignore it, except wheel; both wheel paths share units', () => {
