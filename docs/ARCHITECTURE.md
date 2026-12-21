@@ -108,6 +108,11 @@ polls `FocusInside()` (focus anywhere within the target's top-level window), typ
 tolerance for mixed-DPI layouts) before the characters and again before Enter. DeskDive gets
 the same request as separate click, text and Enter steps.
 
+Within one batch, flash-borrow keeps focus on the target while the next click or keystroke
+follows at once, then restores it after the last one. A wait over 250 ms or a Terra lookup
+ends the hold, so the user's own typing never lands in the borrowed window. A failure, stop,
+backend switch or worker exit also hands focus back; a window the user switched to wins.
+
 `SwitchingActuator` selects between the two at observation boundaries only, never between a
 status check and an action. A stop halts the task in flight; it is not a latch, and the next
 task resumes the backend. Pause is the session lock's job.

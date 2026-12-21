@@ -131,6 +131,10 @@ public static class SkywingNative
   [DllImport("user32.dll")]
   static extern IntPtr GetAncestor(IntPtr hwnd, int flags);
   [DllImport("user32.dll")]
+  static extern IntPtr GetWindow(IntPtr hwnd, int command);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+  [DllImport("user32.dll")]
   static extern bool ScreenToClient(IntPtr hwnd, ref Point p);
   [DllImport("user32.dll")]
   static extern bool PostMessageW(IntPtr hwnd, int message, IntPtr w, IntPtr l);
@@ -314,6 +318,14 @@ public static class SkywingNative
       || cls == "UnrealWindow"
       || cls.StartsWith("Microsoft.UI.Content.", StringComparison.Ordinal)
       || cls.StartsWith("Windows.UI.Input.InputSite", StringComparison.Ordinal);
+  }
+
+  // Windows 11 Notepad shares its top-level class with the classic one, which owns a plain Edit
+  // child that does honour posted input. The class name alone cannot tell them apart.
+  static bool ModernNotepad(IntPtr hwnd)
+  {
+    IntPtr root = GetAncestor(hwnd, 2);
+    return ClassOf(root) == "Notepad" && FindWindowExW(root, IntPtr.Zero, "Edit", null) == IntPtr.Zero;
   }
 
   // Model deltas are wheel notches (DeskDive convention, e.g. -3). Raw wheel
@@ -765,12 +777,29 @@ public static class SkywingNative
     overlay.Invoke(new Action(() => overlay.Draw(p, text, area, guard, BadgeSource(sourceLabel))));
   }
 
+  // Live only between the steps of one batch: the user's window to give focus back to,
+  // the window the batch put focus in, and the territory it works in.
   static IntPtr batchSavedFg = IntPtr.Zero;
+  static IntPtr batchRoot = IntPtr.Zero;
+  static Rectangle batchArea;
+
+  // A new foreground window inside the territory is the batch's own doing (a dialog, a launched
+  // app). One elsewhere means the user switched windows, and that choice must win.
+  public static bool MovedByUser(IntPtr now, IntPtr held, bool insideTerritory)
+  {
+    return now != IntPtr.Zero && now != held && !insideTerritory;
+  }
+
+  static bool UserHasFocus(IntPtr now)
+  {
+    Rect r;
+    return MovedByUser(now, batchRoot, GetWindowRect(now, out r) && batchArea.Contains((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+  }
 
   public static void Hide()
   {
     lastSyntheticCursor = null;
-    batchSavedFg = IntPtr.Zero;
+    batchSavedFg = batchRoot = IntPtr.Zero;
     HideOverlay();
   }
 
@@ -782,9 +811,10 @@ public static class SkywingNative
 
   public static void ReleaseBatchFocus(bool restore)
   {
-    IntPtr saved = batchSavedFg;
-    batchSavedFg = IntPtr.Zero;
-    if (restore && saved != IntPtr.Zero && GetForegroundWindow() != saved)
+    IntPtr saved = batchSavedFg, now = GetForegroundWindow();
+    bool userMoved = UserHasFocus(now);
+    batchSavedFg = batchRoot = IntPtr.Zero;
+    if (restore && saved != IntPtr.Zero && now != saved && !userMoved)
       SetForegroundWindow(saved);
   }
 
@@ -1044,6 +1074,15 @@ public static class SkywingNative
     return focus != IntPtr.Zero && root != IntPtr.Zero && (focus == hwnd || focus == root || GetAncestor(focus, 2) == root);
   }
 
+  // Suggestion lists and menus are separate top-level windows owned by the window being typed in.
+  static bool OwnedBy(IntPtr window, IntPtr root)
+  {
+    IntPtr owner = GetAncestor(window, 2);
+    for (int i = 0; i < 8 && owner != IntPtr.Zero; i++)
+      if ((owner = GetWindow(owner, 4)) == root) return root != IntPtr.Zero;
+    return false;
+  }
+
   public static bool NearPoint(Point a, Point b, int tol)
   {
     return Math.Abs(a.X - b.X) <= tol && Math.Abs(a.Y - b.Y) <= tol;
@@ -1071,6 +1110,9 @@ public static class SkywingNative
     if (Interrupted(area, guard, mode, prev))
       return Pause(true);
     IntPtr fg = GetForegroundWindow(), root = GetAncestor(hwnd, 2);
+    // The user switched windows between two steps: give focus back there, not to the older window.
+    if (restoreFocus && batchSavedFg != IntPtr.Zero && UserHasFocus(fg))
+      batchSavedFg = fg;
     if (restoreFocus && holdFocus && batchSavedFg == IntPtr.Zero && fg != IntPtr.Zero && !SameTopLevel(fg, hwnd, root))
       batchSavedFg = fg;
     if (Held())
@@ -1080,6 +1122,20 @@ public static class SkywingNative
     }
     if (root == IntPtr.Zero || WindowFromPoint(p) != hwnd)
       return Block("Target changed");
+    // Keyboard input follows focus, not pixels. With focus held, a suggestion list opened by the
+    // previous step can cover the point; the keys still belong to the window that owns it.
+    if ((type == "key" || (type == "text" && !clickFirst)) && fg != root && fg == batchRoot && OwnedBy(hwnd, fg))
+      hwnd = root = fg;
+    if (holdFocus)
+    {
+      batchRoot = root;
+      batchArea = area;
+    }
+    Func<bool> covered = () =>
+    {
+      IntPtr top = WindowFromPoint(p);
+      return !SameTopLevel(top, hwnd, root) && !OwnedBy(top, root);
+    };
     bool focusRestored = true, returnedCursor = false, completed = false, moved = false, userPaused = false;
     // Seeded with the parked point we entered on (takeover only), then every point this worker sets.
     Point? entry = lastSyntheticCursor, synthetic = entry;
@@ -1131,7 +1187,7 @@ public static class SkywingNative
             events.Add(KeyEvent(0, c, 6));
           }
           Verify(id, area, true);
-          if (!FocusInside(root, hwnd) || !SameTopLevel(WindowFromPoint(p), hwnd, root)) return Block("Target changed");
+          if (!FocusInside(root, hwnd) || covered()) return Block("Target changed");
           if (Held() || !NearPoint(CursorPosition(), p, 2)) return pause(true);
           if (GetForegroundWindow() != root) return Block("Target does not own keyboard focus");
           Send(events.ToArray());
@@ -1140,7 +1196,7 @@ public static class SkywingNative
             Thread.Sleep(25);
             Verify(id, area, true);
             if (Held() || !NearPoint(CursorPosition(), p, 2)) return pause(true);
-            if (!SameTopLevel(WindowFromPoint(p), hwnd, root) || !FocusInside(root, hwnd) || GetForegroundWindow() != root)
+            if (covered() || !FocusInside(root, hwnd) || GetForegroundWindow() != root)
               return Block("Target does not own keyboard focus");
             Send(KeyEvent(13, 0, 0), KeyEvent(13, 0, 2));
           }
@@ -1187,6 +1243,8 @@ public static class SkywingNative
           }
           // Let the target window process the key chord (e.g. Enter / Ctrl+A) before focus snaps back.
           if (restoreFocus && holdMs == 0) Thread.Sleep(holdFocus ? 25 : 55);
+          // A key-up lost to the focus change would leave a game holding the key.
+          else if (restoreFocus) Thread.Sleep(25);
         }
       }
       else if (type == "drag")
@@ -1263,21 +1321,20 @@ public static class SkywingNative
         if (!restored)
           throw new Exception("Cursor restoration failed; inspect desktop");
       }
+      // The last step settles the batch even when focus is not handed back below, so a stale
+      // window can never be restored by a later, unrelated action.
+      if (restoreFocus && !holdFocus)
+      {
+        if (batchSavedFg != IntPtr.Zero) fg = batchSavedFg;
+        batchSavedFg = batchRoot = IntPtr.Zero;
+      }
       // Do not undo a user's own focus change during a sustained key press.
       if (restoreFocus && (!returnedCursor || GetForegroundWindow() == root))
       {
-        if (!holdFocus)
-        {
-          if (batchSavedFg != IntPtr.Zero)
-          {
-            fg = batchSavedFg;
-            batchSavedFg = IntPtr.Zero;
-          }
-          // Right-click opens a popup menu that Windows dismisses if focus snaps back to primary.
-          if (!(type == "click" && button == "right"))
-            if (fg != IntPtr.Zero && GetForegroundWindow() != fg)
-              SetForegroundWindow(fg);
-        }
+        // Right-click opens a popup menu that Windows dismisses if focus snaps back to primary.
+        if (!holdFocus && !(type == "click" && button == "right"))
+          if (fg != IntPtr.Zero && GetForegroundWindow() != fg)
+            SetForegroundWindow(fg);
       }
       focusRestored = fg == IntPtr.Zero || GetForegroundWindow() == fg;
     }
@@ -1330,6 +1387,7 @@ public static class SkywingNative
       // Browser, WebView and Direct3D hosts expose a document, not the game's canvas, through UIA:
       // an Invoke there "succeeds" without clicking anything. Send real input to those hosts.
       bool ignoresPost = IgnoresPostedInput(ClassOf(hwnd)) || IgnoresPostedInput(ClassOf(GetAncestor(hwnd, 2)));
+      if (ModernNotepad(hwnd)) ignoresPost = true;
       bool uiaClick = type == "click" && count == 1 && (String.IsNullOrEmpty(button) || button == "left") && !ignoresPost;
       // A UIA value write or WM_CHAR cannot perform an atomic click + type + Enter.
       // Preserve the legacy background-only attempt for plain focusless text.
@@ -1353,6 +1411,8 @@ public static class SkywingNative
         // really fires and focusless-only reports blocked honestly.
         bool postable = type == "scroll" || !(IgnoresPostedInput(ClassOf(hwnd)) || IgnoresPostedInput(ClassOf(GetAncestor(hwnd, 2))));
         if (type == "key" && holdMs > 0)
+          postable = false;
+        if (type != "scroll" && ignoresPost)
           postable = false;
         if (postable && Post(hwnd, p, type, button, count, delta, text, keys))
           result = Ok("postmessage");

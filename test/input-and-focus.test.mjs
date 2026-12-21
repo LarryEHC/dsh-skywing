@@ -16,7 +16,7 @@ import { normalizeConfig } from '../lib/config.js';
 import { assessActionRisk } from '../lib/safety.js';
 import { DesktopTaskOrchestrator } from '../lib/orchestrator.js';
 import { actionGuide, fastActions, sanitizeActions } from '../lib/subbrain-dsh.js';
-import { DashScopeRealtimeVoice } from '../lib/voice-dashscope.js';
+import { DashScopeRealtimeVoice, GeminiLiveVoice } from '../lib/voice-dashscope.js';
 import { registerWebApi } from '../lib/web-api.js';
 
 const modes = ['flash-borrow', 'keep-focus', 'takeover', 'focusless-only'];
@@ -450,4 +450,182 @@ test('scroll sign is explicit in SubBrain actionGuide and live voice identity in
     }
     voice.stop();
   }
+});
+
+// Audit of the batch focus hold. A fake backend records holds and releases; no desktop input.
+function batchDesktop({ delivery = () => 'flash-borrow', reply, release = () => {} } = {}) {
+  const calls = [], releases = [];
+  const actuator = {
+    kind: 'dual-monitor',
+    observe: () => ({ bounds, image: { base64: 'AA==' }, envelope: { seq: 1, session_id: 's', generation_id: 1 } }),
+    status: () => ({ state: 'ready', next_seq: calls.length + 1, session_id: 's', generation_id: 1, observation_id: 'o' }),
+    act(action, envelope, controls, signal, options) {
+      calls.push([action.type, !!options?.holdFocus]);
+      return reply?.(calls.length - 1) ?? { ok: true, delivery: delivery(action) };
+    },
+    releaseBatchFocus(restore) { releases.push(restore); return release(); },
+  };
+  const subBrain = { groundPoint: () => ({ found: true, x: 0.4, y: 0.7 }) };
+  const orchestrator = new DesktopTaskOrchestrator({ actuator, subBrain, config: { actuator: { kind: 'dual-monitor' } } });
+  return { calls, releases, orchestrator, direct: actions => orchestrator.actDirect({ actions }) };
+}
+const press = { type: 'click', x: 0.2, y: 0.2, button: 'left', count: 1 };
+const enter = { type: 'key', chord: ['ENTER'] };
+
+test('audit: focus cleanup never replaces the batch outcome, whatever the backend returns', async () => {
+  const blocked = i => (i === 1 ? { ok: false, status: 'blocked', reason: 'Target changed' } : undefined);
+  for (const release of [() => undefined, () => { throw new Error('worker gone'); }, () => Promise.reject(new Error('worker gone'))]) {
+    const d = batchDesktop({ reply: blocked, release });
+    const out = await d.direct([press, enter, enter]);
+    assert.deepEqual([out.status, out.summary], ['blocked', 'Target changed']);
+    assert.deepEqual(d.releases, [true]);
+  }
+});
+
+test('audit: focus is held only while the next input follows at once', async () => {
+  const wait = ms => ({ type: 'wait', ms });
+  const drag = { type: 'drag', from: { x: 0.1, y: 0.1 }, to: { x: 0.2, y: 0.2 } };
+  const scroll = { type: 'scroll', x: 0.5, y: 0.5, delta: -3 };
+  const holds = async actions => { const d = batchDesktop(); assert.equal((await d.direct(actions)).status, 'done'); return d.calls.map(c => c[1]); };
+  // The user keeps typing on the primary screen during a long wait: never hold across it.
+  assert.deepEqual(await holds([press, wait(2000), enter]), [false, false, false]);
+  assert.deepEqual(await holds([press, wait(200), wait(200), enter]), [false, false, false, false]);
+  assert.deepEqual(await holds([press, wait(100), enter]), [true, false, false]);
+  assert.deepEqual(await holds([press, enter, wait(2000)]), [true, false, false]);
+  // Drag-select then copy, and a borrowed scroll in mid-batch, keep the hold too.
+  assert.deepEqual(await holds([drag, { type: 'key', chord: ['CTRL', 'C'] }]), [true, false]);
+  assert.deepEqual(await holds([press, scroll, enter]), [true, true, false]);
+  // Terra takes seconds to locate the next target.
+  const d = batchDesktop();
+  await d.orchestrator.actFast({ actions: [{ ...press, reason: 'Search box' }, { ...plain, reason: 'Search box' }], targeting: 'terra' });
+  assert.deepEqual(d.calls, [['click', false], ['text', false]]);
+});
+
+test('audit: a last step delivered without borrowing releases the hold, but keeps a right-click menu open', async () => {
+  const last = type => ({ delivery: a => (a.type === type || a.button === 'right' ? 'postmessage' : 'flash-borrow') });
+  const typed = batchDesktop(last('text'));
+  await typed.direct([press, plain, { type: 'wait', ms: 1 }]);
+  assert.deepEqual(typed.releases, [true]);
+  const menu = batchDesktop(last());
+  await menu.direct([press, { ...press, button: 'right' }]);
+  assert.deepEqual(menu.releases, [false]);
+  const borrowed = batchDesktop();
+  await borrowed.direct([press, { ...press, button: 'right' }]);
+  assert.deepEqual(borrowed.releases, []);
+  // Only the physical cursor entering the territory proves the user is there; other pauses restore.
+  const paused = batchDesktop({ reply: i => (i === 1 ? { ok: false, status: 'paused', paused: true } : undefined) });
+  await paused.direct([press, enter]);
+  assert.deepEqual(paused.releases, [true]);
+});
+
+test('audit: stopping or switching backend in mid-batch hands focus back before the worker forgets it', async t => {
+  const { device, requests } = worker(t);
+  const methods = () => requests.map(r => r.method).filter(m => ['act', 'releaseFocus', 'hide'].includes(m));
+  let frame = await device.observe();
+  await device.act(press, frame.envelope, [], undefined, { holdFocus: true });
+  assert.equal(requests.at(-1).holdFocus, true);
+  await device.stop();
+  assert.deepEqual(methods(), ['act', 'releaseFocus', 'hide']);
+  assert.equal(requests.find(r => r.method === 'releaseFocus').restore, true);
+  // Nothing is held any more: a late cleanup is a no-op that still returns a promise.
+  await device.releaseBatchFocus(true).catch(assert.fail);
+  assert.equal(methods().filter(m => m === 'releaseFocus').length, 1);
+  await device.resume();
+  frame = await device.observe();
+  await device.act(press, frame.envelope);
+  await device.stop();
+  assert.equal(methods().filter(m => m === 'releaseFocus').length, 1);
+});
+
+test('audit: native batch state cannot go stale, respects the user and lets owned popups cover the input', () => {
+  const src = readFileSync(cs, 'utf8');
+  const borrow = src.slice(src.indexOf('static object Borrow('), src.indexOf('static bool FocusInside('));
+  const settle = borrow.slice(borrow.lastIndexOf('finally'));
+  // The last step clears the saved window unconditionally, before the held-key focus check.
+  assert.match(settle, /if \(restoreFocus && !holdFocus\)\s*\{\s*if \(batchSavedFg != IntPtr\.Zero\) fg = batchSavedFg;\s*batchSavedFg = batchRoot = IntPtr\.Zero;\s*\}[\s\S]*if \(restoreFocus && \(!returnedCursor/);
+  assert.match(borrow, /batchSavedFg != IntPtr\.Zero && UserHasFocus\(fg\)\)\s*batchSavedFg = fg;/);
+  assert.equal(borrow.match(/covered\(\)/g).length, 2);
+  // Clicks stay strict: a popup over the point must never be clicked instead of the input.
+  assert.equal(borrow.match(/!SameTopLevel\(WindowFromPoint\(p\), hwnd, root\)\)/g).length, 2);
+  const act = src.slice(src.indexOf('public static object Act('));
+  assert.match(act, /if \(ModernNotepad\(hwnd\)\) ignoresPost = true;\s*bool uiaClick/);
+  assert.match(act, /if \(type != "scroll" && ignoresPost\)\s*postable = false;/);
+  const js = readFileSync(new URL('../lib/actuator-dual-monitor.js', import.meta.url), 'utf8');
+  assert.match(js, /\[SkywingNative\]::ReleaseBatchFocus\(\$true\)`;/, 'worker exit hands focus back');
+  if (process.platform !== 'win32') return;
+  // ModernNotepad, OwnedBy and UserHasFocus only read window relations. The probe windows are
+  // created hidden and never activated.
+  const refs = 'System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes,WindowsBase';
+  const script = `$ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName ${refs}
+    Add-Type -Path $env:SKYWING_CS -ReferencedAssemblies ${refs}
+    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class Probe {
+      delegate IntPtr Proc(IntPtr h, uint m, IntPtr w, IntPtr l);
+      [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Cls { public uint style; public Proc proc; public int a, b; public IntPtr inst, icon, cursor, brush; public string menu, name; }
+      [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern ushort RegisterClassW(ref Cls c);
+      [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr DefWindowProcW(IntPtr h, uint m, IntPtr w, IntPtr l);
+      [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateWindowExW(uint ex, string c, string t, uint s, int x, int y, int w, int h, IntPtr p, IntPtr m, IntPtr i, IntPtr d);
+      static readonly Proc proc = DefWindowProcW;
+      public static void Register(string n) { var c = new Cls { proc = proc, name = n }; RegisterClassW(ref c); }
+      public static IntPtr Make(string c, uint s, IntPtr p) { return CreateWindowExW(0x08000000, c, "", s, 0, 0, 10, 10, p, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero); } }'
+    [Probe]::Register('Notepad'); [Probe]::Register('RichEditD2DPT')
+    $popup = [uint32]2147483648; $child = [uint32]1073741824; $z = [IntPtr]::Zero
+    $modern = [Probe]::Make('Notepad', $popup, $z); $page = [Probe]::Make('RichEditD2DPT', $child, $modern)
+    $classic = [Probe]::Make('Notepad', $popup, $z); $edit = [Probe]::Make('Edit', $child, $classic)
+    $list = [Probe]::Make('Static', $popup, $modern); $nested = [Probe]::Make('Static', $popup, $list)
+    $flags = [Reflection.BindingFlags]'NonPublic,Static'
+    function Call($name) { [SkywingNative].GetMethod($name, $flags).Invoke($null, [object[]]$args) }
+    ConvertTo-Json -Compress @(
+      (Call ModernNotepad $modern), (Call ModernNotepad $page), (Call ModernNotepad $classic), (Call ModernNotepad $edit), (Call ModernNotepad $list),
+      (Call OwnedBy $list $modern), (Call OwnedBy $nested $modern), (Call OwnedBy $page $modern), (Call OwnedBy $classic $modern), (Call OwnedBy $classic $z),
+      [SkywingNative]::MovedByUser([IntPtr]7, [IntPtr]9, $false), [SkywingNative]::MovedByUser([IntPtr]7, [IntPtr]9, $true),
+      [SkywingNative]::MovedByUser([IntPtr]9, [IntPtr]9, $false), [SkywingNative]::MovedByUser($z, [IntPtr]9, $false))`;
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...process.env, SKYWING_CS: cs }, windowsHide: true, encoding: 'utf8', timeout: 60000,
+  });
+  assert.deepEqual(JSON.parse(out.trim().split(/\r?\n/).at(-1)), [
+    true, true, false, false, false,
+    true, true, false, false, false,
+    true, false, false, false]);
+});
+
+test('audit: voice identity names the real Gemini model and backend and never presents defaults as facts', async t => {
+  const start = async (Voice, config) => {
+    const sent = [];
+    const voice = new Voice({ home, dshHome: home, toml: join(home, 'empty'), config,
+      env: { DASHSCOPE_API_KEY: 'secret-dash-key', GEMINI_API_KEY: 'secret-gem-key', DASHSCOPE_WORKSPACE_ID: 'ws' },
+      connect: async () => ({ send: p => sent.push(p), close() {} }) });
+    t.after(() => voice.stop());
+    await voice.start({});
+    const prompt = sent[0]?.setup?.systemInstruction.parts[0].text ?? sent[0]?.session.instructions;
+    if (prompt) assert.doesNotMatch(prompt, /secret-/);
+    return prompt;
+  };
+  const gemini = normalizeConfig({ actuator: { kind: 'dual-monitor', fallbackMode: 'takeover' },
+    subBrain: { provider: 'p', model: 'm' }, voice: { kind: 'gemini-live', model: 'gemini-test-live' } });
+  for (const Voice of [DashScopeRealtimeVoice, GeminiLiveVoice]) {
+    const prompt = await start(Voice, () => gemini);
+    assert.match(prompt, /语音模型=gemini-test-live，/);
+    assert.match(prompt, /视觉小脑=p\/m\(none\)，控屏模式=接管鼠标/);
+    // Both can be switched in Settings without restarting the voice session.
+    assert.match(prompt, /会话开始时的设置/);
+  }
+  const deskdive = await start(DashScopeRealtimeVoice, () => normalizeConfig({ voice: { routeMode: 'conversation' } }));
+  assert.match(deskdive, /路由=对话\+控屏，播报=小米 MiMo，.*控屏模式=DeskDive。/);
+  assert.match(deskdive, /你是听写助手/);
+  assert.doesNotMatch(await start(DashScopeRealtimeVoice, { kind: 'dashscope-qwen-omni-realtime' }), /无感瞬借/);
+  assert.equal(await start(DashScopeRealtimeVoice, () => normalizeConfig({ voice: { routeMode: 'escort_only' } })), undefined);
+});
+
+test('audit: wheel units keep their sign through the posted wParam and the native event', { skip: process.platform !== 'win32' }, () => {
+  const refs = 'System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes,WindowsBase';
+  const script = `$ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName ${refs}
+    Add-Type -Path $env:SKYWING_CS -ReferencedAssemblies ${refs}
+    Add-Type -TypeDefinition 'using System; public static class Wheel { public static int High(int wheel) { long w = new IntPtr(wheel << 16).ToInt64(); return (w & 0xffff) != 0 ? 99999 : (short)((w >> 16) & 0xffff); } }'
+    ConvertTo-Json -Compress @(-3, 3, -303, 572, -10000, 10000, -119, 119 | ForEach-Object { [Wheel]::High([SkywingNative]::WheelDelta($_)) })`;
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...process.env, SKYWING_CS: cs }, windowsHide: true, encoding: 'utf8', timeout: 60000,
+  });
+  assert.deepEqual(JSON.parse(out.trim().split(/\r?\n/).at(-1)), [-360, 360, -303, 572, -10000, 10000, -14280, 14280]);
 });
