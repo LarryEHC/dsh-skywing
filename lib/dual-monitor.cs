@@ -302,6 +302,7 @@ public static class SkywingNative
       || cls == "Windows.UI.Core.CoreWindow"
       || cls == "ApplicationFrameWindow"
       || cls == "ApplicationFrameInputSinkWindow"
+      || cls == "CabinetWClass"
       || cls.StartsWith("Microsoft.UI.Content.", StringComparison.Ordinal)
       || cls.StartsWith("Windows.UI.Input.InputSite", StringComparison.Ordinal);
   }
@@ -1237,8 +1238,10 @@ public static class SkywingNative
       // Do not undo a user's own focus change during a sustained key press.
       if (restoreFocus && (!returnedCursor || GetForegroundWindow() == root))
       {
-        if (fg != IntPtr.Zero && GetForegroundWindow() != fg)
-          SetForegroundWindow(fg);
+        // Right-click opens a popup menu that Windows dismisses if focus snaps back to primary.
+        if (!(type == "click" && button == "right"))
+          if (fg != IntPtr.Zero && GetForegroundWindow() != fg)
+            SetForegroundWindow(fg);
       }
       focusRestored = fg == IntPtr.Zero || GetForegroundWindow() == fg;
     }

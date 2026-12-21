@@ -98,12 +98,32 @@ test('Terra adapts when a provider rejects reasoningEffort none and surfaces rea
   const brain3 = new DshLlmSubBrain({
     attachments: { saveImage: () => 'ref' },
     llm: {
-      async *stream() { yield { type: 'finish', reason: { kind: 'error' }, error: { message: 'quota exceeded' } }; },
+      async *stream() {
+        yield { type: 'error', error: { message: 'quota exceeded' } };
+        yield { type: 'finish', reason: { kind: 'error' } };
+      },
     },
   }, () => ({ provider: 'mag-chat', model: 'chatgpt-api/gpt-6.1-terra', reasoningEffort: 'high' }));
   const failed = await brain3.groundPoint({ frame: { ...frame }, target: 'Start' });
   assert.equal(failed.found, false);
   assert.match(failed.reason, /Terra model error:.*quota exceeded/);
+
+  // 4. Opaque { type: 'finish', reason: { kind: 'error' } } on 'none' falls back to configured effort and caches it.
+  const calls4 = [];
+  const brain4 = new DshLlmSubBrain({
+    attachments: { saveImage: () => 'ref' },
+    llm: {
+      async *stream(args) {
+        calls4.push(args.reasoningEffort);
+        if (args.reasoningEffort !== 'high') { yield { type: 'finish', reason: { kind: 'error' } }; return; }
+        yield { type: 'text-delta', text: JSON.stringify(aim) };
+      },
+    },
+  }, () => ({ provider: 'mag-chat', model: 'chatgpt-api/gpt-6.1-terra', reasoningEffort: 'high' }));
+  assert.deepEqual(await brain4.groundPoint({ frame: { ...frame }, target: 'Account' }), aim);
+  assert.deepEqual(calls4, ['none', 'minimal', 'low', 'high']);
+  assert.deepEqual(await brain4.groundPoint({ frame: { ...frame }, target: 'Account' }), aim);
+  assert.deepEqual(calls4, ['none', 'minimal', 'low', 'high', 'high'], 'cached working effort used on next call');
 });
 
 function desktop() {
@@ -347,6 +367,9 @@ test('superseded DashScope tool calls skip stale function_call_output and respon
   f.message({ type: 'error', error: { message: 'Error append image before append audio.' } });
   assert.equal(f.voice.autopilotStatus().active, true);
   assert.equal(f.voice.status().state, 'listening');
+  // 4. Leading corrective stop phrase ("先停止。啊，我告诉你...") halts autopilot & running task cleanly.
+  f.message({ type: 'conversation.item.input_audio_transcription.completed', transcript: '先停止。啊，我告诉你啊，右键新建一个文本文档。' });
+  assert.equal(f.voice.autopilotStatus().active, false);
 });
 
 test('Gemini closes a pending transcript before a tool call and declares M6 tool schemas', async t => {
