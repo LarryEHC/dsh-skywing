@@ -303,6 +303,15 @@ public static class SkywingNative
       || cls == "ApplicationFrameWindow"
       || cls == "ApplicationFrameInputSinkWindow"
       || cls == "CabinetWClass"
+      || cls == "RichEditD2DPT"
+      || cls == "NotepadTextBox"
+      || cls == "DesktopWindowXamlSource"
+      || cls == "Windows.UI.Composition.DesktopWindowContentBridge"
+      || cls == "WeChatMainWndForPC"
+      || cls == "ChatWnd"
+      || cls == "SDL_app"
+      || cls == "UnityWndClass"
+      || cls == "UnrealWindow"
       || cls.StartsWith("Microsoft.UI.Content.", StringComparison.Ordinal)
       || cls.StartsWith("Windows.UI.Input.InputSite", StringComparison.Ordinal);
   }
@@ -756,9 +765,12 @@ public static class SkywingNative
     overlay.Invoke(new Action(() => overlay.Draw(p, text, area, guard, BadgeSource(sourceLabel))));
   }
 
+  static IntPtr batchSavedFg = IntPtr.Zero;
+
   public static void Hide()
   {
     lastSyntheticCursor = null;
+    batchSavedFg = IntPtr.Zero;
     HideOverlay();
   }
 
@@ -766,6 +778,14 @@ public static class SkywingNative
   {
     if (overlay != null)
       overlay.Invoke(new Action(overlay.Hide));
+  }
+
+  public static void ReleaseBatchFocus(bool restore)
+  {
+    IntPtr saved = batchSavedFg;
+    batchSavedFg = IntPtr.Zero;
+    if (restore && saved != IntPtr.Zero && GetForegroundWindow() != saved)
+      SetForegroundWindow(saved);
   }
 
   static bool Uia(Point p, string type, string text, Rectangle area, bool guard)
@@ -1040,7 +1060,7 @@ public static class SkywingNative
     return moved && NearPoint(landed, target, 2);
   }
 
-  static object Borrow(bool show, string id, Rectangle area, bool guard, IntPtr hwnd, Point p, Point to, string type, string button, int count, int delta, string text, int[] keys, int holdMs = 0, string sourceLabel = "", string mode = "flash-borrow", bool submit = false, bool clickFirst = false)
+  static object Borrow(bool show, string id, Rectangle area, bool guard, IntPtr hwnd, Point p, Point to, string type, string button, int count, int delta, string text, int[] keys, int holdMs = 0, string sourceLabel = "", string mode = "flash-borrow", bool submit = false, bool clickFirst = false, bool holdFocus = false)
   {
     bool restoreCursor = mode != "takeover";
     bool restoreFocus = mode == "flash-borrow";
@@ -1051,6 +1071,8 @@ public static class SkywingNative
     if (Interrupted(area, guard, mode, prev))
       return Pause(true);
     IntPtr fg = GetForegroundWindow(), root = GetAncestor(hwnd, 2);
+    if (restoreFocus && holdFocus && batchSavedFg == IntPtr.Zero && fg != IntPtr.Zero && !SameTopLevel(fg, hwnd, root))
+      batchSavedFg = fg;
     if (Held())
     {
       lastSyntheticCursor = null;
@@ -1122,6 +1144,8 @@ public static class SkywingNative
               return Block("Target does not own keyboard focus");
             Send(KeyEvent(13, 0, 0), KeyEvent(13, 0, 2));
           }
+          // Let Chromium, Electron and WinUI dequeue SendInput keystrokes before flash-borrow restores focus.
+          if (restoreFocus) Thread.Sleep(holdFocus ? 25 : submit ? 65 : 35);
         }
         else
         {
@@ -1161,6 +1185,8 @@ public static class SkywingNative
             Send(upEvents);
             guard = guard || watchParked;
           }
+          // Let the target window process the key chord (e.g. Enter / Ctrl+A) before focus snaps back.
+          if (restoreFocus && holdMs == 0) Thread.Sleep(holdFocus ? 25 : 55);
         }
       }
       else if (type == "drag")
@@ -1211,6 +1237,8 @@ public static class SkywingNative
           }
           Thread.Sleep(12);
         }
+        // When another keyboard/text action follows in the same batch, let the caret settle.
+        if (restoreFocus && holdFocus) Thread.Sleep(25);
       }
       else
         return Block("Unsupported action");
@@ -1238,10 +1266,18 @@ public static class SkywingNative
       // Do not undo a user's own focus change during a sustained key press.
       if (restoreFocus && (!returnedCursor || GetForegroundWindow() == root))
       {
-        // Right-click opens a popup menu that Windows dismisses if focus snaps back to primary.
-        if (!(type == "click" && button == "right"))
-          if (fg != IntPtr.Zero && GetForegroundWindow() != fg)
-            SetForegroundWindow(fg);
+        if (!holdFocus)
+        {
+          if (batchSavedFg != IntPtr.Zero)
+          {
+            fg = batchSavedFg;
+            batchSavedFg = IntPtr.Zero;
+          }
+          // Right-click opens a popup menu that Windows dismisses if focus snaps back to primary.
+          if (!(type == "click" && button == "right"))
+            if (fg != IntPtr.Zero && GetForegroundWindow() != fg)
+              SetForegroundWindow(fg);
+        }
       }
       focusRestored = fg == IntPtr.Zero || GetForegroundWindow() == fg;
     }
@@ -1264,7 +1300,7 @@ public static class SkywingNative
     return true;
   }
 
-  public static object Act(string id, int x, int y, int w, int h, bool guard, bool show, bool borrow, string type, int px, int py, int tx, int ty, string button, int count, int delta, string text, string[] chord, string intent, int holdMs = 0, string sourceLabel = "", string mode = "flash-borrow", bool submit = false, bool clickFirst = false)
+  public static object Act(string id, int x, int y, int w, int h, bool guard, bool show, bool borrow, string type, int px, int py, int tx, int ty, string button, int count, int delta, string text, string[] chord, string intent, int holdMs = 0, string sourceLabel = "", string mode = "flash-borrow", bool submit = false, bool clickFirst = false, bool holdFocus = false)
   {
     var area = new Rectangle(x, y, w, h);
     var p = new Point(px, py);
@@ -1300,7 +1336,7 @@ public static class SkywingNative
       if (type == "text" && (ignoresPost || clickFirst || submit) && (borrow || clickFirst || submit))
       {
         if (!borrow) return Block("Control requires focus or physical cursor (focusless-only mode)");
-        return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys, holdMs, sourceLabel, mode, submit, clickFirst);
+        return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys, holdMs, sourceLabel, mode, submit, clickFirst, holdFocus);
       }
       if ((type == "text" || uiaClick) && Uia(p, type, text, area, guard))
       {
@@ -1323,7 +1359,7 @@ public static class SkywingNative
         else if (!borrow)
           return Block("Control requires focus or physical cursor (focusless-only mode)");
         else
-          return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys, holdMs, sourceLabel, mode, submit, clickFirst);
+          return Borrow(show, id, area, guard, hwnd, p, to, type, button, count, delta, text, keys, holdMs, sourceLabel, mode, submit, clickFirst, holdFocus);
       }
     }
 

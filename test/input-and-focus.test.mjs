@@ -15,7 +15,7 @@ import { DualMonitorActuator, SwitchingActuator } from '../lib/actuator-dual-mon
 import { normalizeConfig } from '../lib/config.js';
 import { assessActionRisk } from '../lib/safety.js';
 import { DesktopTaskOrchestrator } from '../lib/orchestrator.js';
-import { fastActions, sanitizeActions } from '../lib/subbrain-dsh.js';
+import { actionGuide, fastActions, sanitizeActions } from '../lib/subbrain-dsh.js';
 import { DashScopeRealtimeVoice } from '../lib/voice-dashscope.js';
 import { registerWebApi } from '../lib/web-api.js';
 
@@ -349,4 +349,105 @@ test('audit: PowerShell 5.1 Rearm adopts only an unmoved, unheld, unpaused parke
     env: { ...process.env, SKYWING_CS: cs }, windowsHide: true, encoding: 'utf8', timeout: 60000,
   });
   assert.deepEqual(JSON.parse(result), ['107,48', 'none', 'none', 'none', 'none', 'none']);
+});
+
+test('batch focus hold keeps focus across click/key/text and releases on early stop or user pause', async () => {
+  const makeEnv = (replyAt) => {
+    const calls = [], releases = [];
+    const actuator = {
+      kind: 'dual-monitor',
+      observe: () => ({ bounds, image: { base64: 'AA==' }, envelope: { seq: 1, session_id: 's', generation_id: 1, scene_revision: 1, observation_id: 'o1' } }),
+      status: () => ({ state: 'ready', next_seq: calls.length + 1, session_id: 's', generation_id: 1, scene_revision: 1, observation_id: 'o1' }),
+      act(action, envelope, controls, signal, options) {
+        const idx = calls.length;
+        calls.push({ action, holdFocus: !!options?.holdFocus });
+        return replyAt(idx);
+      },
+      releaseBatchFocus(restore) { releases.push(restore); },
+    };
+    const subBrain = {
+      async decide() {
+        return {
+          status: 'continue', thought: 'type and submit',
+          actions: [
+            { type: 'click', x: 0.2, y: 0.2, button: 'left', count: 1 },
+            { type: 'key', chord: ['CTRL', 'A'] },
+            { type: 'text', text: 'Skywing', submit: true },
+          ],
+        };
+      },
+    };
+    const orch = new DesktopTaskOrchestrator({
+      actuator, subBrain, config: normalizeConfig({ actuator: { kind: 'dual-monitor', fallbackMode: 'flash-borrow' } }),
+    });
+    return { calls, releases, orch };
+  };
+
+  // Normal completion: holdFocus true on steps 0 & 1, false on final step 2 (which restores focus in C#).
+  const ok = makeEnv(() => ({ ok: true, delivery: 'flash-borrow' }));
+  await ok.orch.runTask({ goal: 'search', maxSteps: 1 });
+  assert.deepEqual(ok.calls.map(c => [c.action.type, c.holdFocus]), [['click', true], ['key', true], ['text', false]]);
+  assert.deepEqual(ok.releases, []);
+
+  // Mid-batch block: releaseBatchFocus(true) restores primary focus.
+  const blk = makeEnv(i => (i === 1 ? { ok: false, status: 'blocked', reason: 'Target changed' } : { ok: true, delivery: 'flash-borrow' }));
+  await blk.orch.runTask({ goal: 'search', maxSteps: 1 });
+  assert.deepEqual(blk.releases, [true]);
+
+  // Mid-batch user cursor pause: releaseBatchFocus(false) clears saved handle without stealing focus from user.
+  const pau = makeEnv(i => (i === 1 ? { ok: false, status: 'paused', pausedByCursor: true } : { ok: true, delivery: 'flash-borrow' }));
+  await pau.orch.runTask({ goal: 'search', maxSteps: 1 });
+  assert.deepEqual(pau.releases, [false]);
+});
+
+test('native worker settles sent keystrokes before restoring focus and skips PostMessage on Win11 Notepad / WinUI / WeChat', () => {
+  const src = readFileSync(cs, 'utf8');
+  assert.match(src, /static IntPtr batchSavedFg = IntPtr\.Zero;/);
+  assert.match(src, /public static void ReleaseBatchFocus\(bool restore\)/);
+  assert.match(src, /if \(restoreFocus\) Thread\.Sleep\(holdFocus \? 25 : submit \? 65 : 35\);/);
+  assert.match(src, /if \(restoreFocus && holdMs == 0\) Thread\.Sleep\(holdFocus \? 25 : 55\);/);
+  assert.match(src, /"RichEditD2DPT"[\s\S]*"DesktopWindowXamlSource"[\s\S]*"WeChatMainWndForPC"/);
+  if (process.platform === 'win32') {
+    const refs = 'System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes,WindowsBase';
+    const script = `$ErrorActionPreference = 'Stop'
+      Add-Type -AssemblyName ${refs}
+      Add-Type -Path $env:SKYWING_CS -ReferencedAssemblies ${refs}
+      $cls = @('RichEditD2DPT', 'NotepadTextBox', 'DesktopWindowXamlSource', 'Windows.UI.Composition.DesktopWindowContentBridge', 'WeChatMainWndForPC', 'ChatWnd', 'UnityWndClass')
+      ConvertTo-Json -Compress ($cls | ForEach-Object { [SkywingNative]::IgnoresPostedInput($_) })`;
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      env: { ...process.env, SKYWING_CS: cs }, windowsHide: true, encoding: 'utf8', timeout: 60000,
+    });
+    assert.deepEqual(JSON.parse(out.trim().split(/\r?\n/).at(-1)), [true, true, true, true, true, true, true]);
+  }
+});
+
+test('scroll sign is explicit in SubBrain actionGuide and live voice identity injects real config without vendor hallucinations', async () => {
+  assert.match(actionGuide(5), /positive=scroll up, negative=scroll down/i);
+  const sent = [];
+  const fullConfig = normalizeConfig({
+    subBrain: { provider: 'mag-chat', model: 'chatgpt-api/gpt-6.1-terra', reasoningEffort: 'low' },
+    actuator: { kind: 'dual-monitor', fallbackMode: 'keep-focus' },
+    voice: { kind: 'dashscope-qwen-omni-realtime', model: 'qwen3.8-omni-flash-realtime', routeMode: 'realtime_butler' },
+  });
+  for (const routeMode of ['vision_stream', 'realtime_butler', 'direct_subbrain']) {
+    sent.length = 0;
+    const voice = new DashScopeRealtimeVoice({
+      config: () => fullConfig,
+      env: { DASHSCOPE_API_KEY: 'sk-test-key', DASHSCOPE_WORKSPACE_ID: 'ws-test' },
+      connect: async () => ({ send: frame => sent.push(frame), close() {} }),
+      orchestrator: { actFast: async () => ({ ok: true }) },
+    });
+    await voice.start({ routeMode });
+    const { instructions, tools } = sent[0].session;
+    assert.match(instructions, /东亚重工/);
+    assert.match(instructions, /绝不属于阶跃星辰\/StepFun/);
+    assert.match(instructions, /qwen3\.8-omni-flash-realtime/);
+    assert.match(instructions, /mag-chat\/chatgpt-api\/gpt-6\.1-terra\(low\)/);
+    assert.match(instructions, /焦点驻留/);
+    if (routeMode === 'vision_stream') {
+      const fast = tools.find(t => t.name === 'fast_act');
+      assert.match(fast.parameters.properties.delta.description, /positive scrolls up, negative scrolls down/i);
+    }
+    voice.stop();
+  }
 });
