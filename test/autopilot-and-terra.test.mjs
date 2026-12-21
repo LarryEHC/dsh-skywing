@@ -114,14 +114,24 @@ test('completed response and DashScope tool batch pulse without speech; finish c
   const d = desktop(); let frames = 0;
   const f = fixture(t, { ...d, onAutopilotPulse: () => { frames++; } }); await f.voice.start(owner);
   assert.deepEqual(f.sent[0].session.tools.filter(x => x.name.includes('autopilot')).map(x => x.name), ['start_autopilot', 'finish_autopilot']);
-  assert.equal((await f.start(100)).maxSteps, 30);
+  const started = await f.start();
+  assert.equal(started.maxSteps, 0); assert.equal(started.unlimited, true);
   f.done(); await f.advance(299); assert.equal(frames, 0); await f.advance(1);
   assert.equal(frames, 1); assert.equal(f.pulses().length, 1);
+  assert.match(f.pulses()[0].item.content[0].text, /自动驾驶 第1步/);
   assert.equal((await f.call('fast_act', { type: 'double_click', reason: 'Start' }, true)).executed, true);
   assert.equal(d.acts[0].action.count, 2); assert.equal(d.acts[0].sourceLabel, 'Terra');
   await f.advance(); assert.equal(f.pulses().length, 2);
   f.done(); assert.equal((await f.call('finish_autopilot', { summary: 'Done' })).status, 'finished');
   await f.advance(5000); assert.equal(f.pulses().length, 2); assert.equal(f.voice.autopilotStatus().active, false);
+  // Default unlimited runs past 35 steps without stopping until finished; spoken max_steps caps that single run.
+  f.message({ type: 'input_audio_buffer.speech_stopped' });
+  await f.start(); f.done();
+  for (let s = 1; s <= 35; s++) { await f.advance(); assert.equal(f.voice.autopilotStatus().step, s); f.done(); }
+  assert.equal(f.voice.autopilotStatus().active, true); assert.equal(f.voice.autopilotStatus().step, 36);
+  assert.equal((await f.call('finish_autopilot', { summary: 'Won level' })).status, 'finished');
+  f.message({ type: 'input_audio_buffer.speech_stopped' });
+  assert.equal((await f.start(30)).maxSteps, 30);
 });
 
 for (const reason of ['speech_started', 'stop_desktop_task', 'stop_command', 'needs_confirmation', 'paused', 'cursor_entered', 'failures', 'max_steps', 'error']) {
@@ -185,7 +195,7 @@ test('Gemini Live turns receive fresh autonomous text pulses and yield on interr
   f.message({ setupComplete: {} });
   f.message({ toolCall: { functionCalls: [{ id: 'start', name: 'start_autopilot', args: { goal: 'Navigate' } }] } }); await tick();
   f.message({ serverContent: { turnComplete: true } }); await f.advance();
-  assert.match(f.sent.at(-1).realtimeInput.text, /自动驾驶 第1\/30步/);
+  assert.match(f.sent.at(-1).realtimeInput.text, /自动驾驶 第1步/);
   f.message({ serverContent: { interrupted: true } }); assert.equal(f.voice.autopilotStatus().active, false);
 });
 
@@ -273,7 +283,9 @@ test('Gemini closes a pending transcript before a tool call and declares M6 tool
   assert.deepEqual(decl('fast_act').parameters.properties.x, { minimum: 0, maximum: 1, type: 'NUMBER' });
   assert.deepEqual(decl('fast_act').parameters.properties.chord, { type: 'ARRAY', items: { type: 'STRING' } });
   assert.deepEqual(decl('fast_act').parameters.properties.type.enum.length, 8);
-  assert.deepEqual(decl('start_autopilot').parameters.properties.max_steps, { minimum: 1, maximum: 100, type: 'INTEGER' });
+  assert.deepEqual(decl('start_autopilot').parameters.properties.max_steps, {
+    minimum: 1, maximum: 10000, description: 'Optional step limit. Omit unless the user explicitly requested a maximum number of steps.', type: 'INTEGER',
+  });
   assert.deepEqual([decl('start_autopilot').parameters.required, decl('finish_autopilot').parameters.required], [['goal'], ['summary']]);
   assert.equal(JSON.stringify(functionDeclarations).includes('additionalProperties'), false);
   f.message({ setupComplete: {} });
@@ -296,13 +308,14 @@ test('autopilot tools refuse workspace restrictions and non-video sessions', asy
 });
 
 test('targeting and run limits validate persisted and session settings', () => {
-  const cfg = normalizeConfig({ voice: { visionTargeting: 'bad', autopilotMaxSteps: 300, autopilotIntervalMs: 1 } });
-  assert.deepEqual([cfg.voice.visionTargeting, cfg.voice.autopilotMaxSteps, cfg.voice.autopilotIntervalMs], ['terra', 100, 150]);
+  const cfg = normalizeConfig({ voice: { visionTargeting: 'bad', autopilotMaxSteps: 20000, autopilotIntervalMs: 1 } });
+  assert.deepEqual([cfg.voice.visionTargeting, cfg.voice.autopilotMaxSteps, cfg.voice.autopilotIntervalMs], ['terra', 10000, 150]);
+  assert.equal(normalizeConfig().voice.autopilotMaxSteps, 0);
   const lock = new SessionLock(); lock.acquire(owner);
-  for (const patch of [{ visionTargeting: 'bad' }, { autopilotMaxSteps: 101 }, { autopilotIntervalMs: 149 }]) {
+  for (const patch of [{ visionTargeting: 'bad' }, { autopilotMaxSteps: -1 }, { autopilotMaxSteps: 10001 }, { autopilotIntervalMs: 149 }]) {
     assert.throws(() => lock.updateOptions({ ...owner, ...patch }), /Invalid lock/);
   }
-  assert.equal(lock.updateOptions({ ...owner, visionTargeting: 'direct' }).lock.visionTargeting, 'direct');
+  assert.equal(lock.updateOptions({ ...owner, visionTargeting: 'direct', autopilotMaxSteps: 0 }).lock.visionTargeting, 'direct');
 });
 
 test('owner-only SSE, fresh video, targeting hot switch, stop without voice teardown and lease hard stops', async t => {
@@ -319,7 +332,7 @@ test('owner-only SSE, fresh video, targeting hot switch, stop without voice tear
       write(data) { this.data += data; }, end(data) { this.data += data || ''; this.emit('close'); } });
     await routes.get(url)(req, res); assert.equal(res.code, code, path); return res.data;
   }
-  for (const voice of [{ visionTargeting: 'unknown' }, { autopilotMaxSteps: 0 }, { autopilotIntervalMs: 2001 }]) {
+  for (const voice of [{ visionTargeting: 'unknown' }, { autopilotMaxSteps: -1 }, { autopilotMaxSteps: 10001 }, { autopilotIntervalMs: 2001 }]) {
     await request('config', { voice }, 'tab', 400);
   }
   await request('lock/acquire', owner); await request('voice/start'); await f.advance(0);
@@ -357,9 +370,12 @@ test('English and Chinese Dock and Voice Settings render targeting, step limit a
   assert.doesNotMatch(JSON.stringify(dict.en), /\p{Script=Han}/u);
   const runtime = { lock: { ...owner, locked: true, ownerTabId: 'tab', visionTargeting: 'terra' }, entries: [],
     autopilot: { active: true, step: 3, maxSteps: 9 } };
+  const unlimitedRuntime = { ...runtime, autopilot: { active: true, step: 3, maxSteps: 0 } };
   for (lang of ['en', 'zh']) {
     hooks = [runtime]; i = 0; const dock = slots[3](owner), text = JSON.stringify(dock);
     assert.match(text, lang === 'en' ? /Autopilot · Step 3\/9/ : /自动驾驶 · 第 3\/9 步/);
+    hooks = [unlimitedRuntime]; i = 0; const uText = JSON.stringify(slots[3](owner));
+    assert.match(uText, lang === 'en' ? /Autopilot · Step 3"/ : /自动驾驶 · 第 3 步"/);
     assert.ok(dock.children[1].children.some(x => x?.children?.[0] === dict[lang].stopPilot && typeof x.props.onClick === 'function'));
     assert.ok(text.includes(dict[lang].aimTerra) && text.includes(dict[lang].aimDirect));
     hooks = ['voice', { config: normalizeConfig(), models: {}, providers: [], monitors: [], voiceCredentialStatus: {} }, {}, undefined, '', {}, runtime]; i = 0;
@@ -367,8 +383,8 @@ test('English and Chinese Dock and Voice Settings render targeting, step limit a
       typeof node.type === 'function' ? expand(node.type(node.props)) : { ...node, children: expand(node.children) };
     const panel = JSON.stringify(expand(slots[0]({})));
     assert.ok(panel.includes(dict[lang].aimTerra) && panel.includes(dict[lang].autopilotMaxSteps));
-    assert.match(panel, /"min":1,"max":100/);
-    if (lang === 'en') assert.doesNotMatch(text + panel, /\p{Script=Han}/u);
+    assert.match(panel, /"min":0,"max":10000/);
+    if (lang === 'en') assert.doesNotMatch(text + uText + panel, /\p{Script=Han}/u);
   }
 });
 

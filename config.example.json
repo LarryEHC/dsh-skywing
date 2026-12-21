@@ -51,7 +51,7 @@
     "audioOnly": true,
     "videoFps": 1,
     "visionTargeting": "terra",
-    "autopilotMaxSteps": 30,
+    "autopilotMaxSteps": 0,
     "autopilotIntervalMs": 300,
     "videoMaxSize": [768, 432],
     "routeMode": "realtime_butler",

@@ -157,8 +157,8 @@ keep their own coordinates.
 
 **Autopilot loop.** `start_autopilot(goal, max_steps?)` (offered only on this route and only
 when the orchestrator can act) turns the turn-based model into a continuous assistant. The
-adapter keeps one run: `step`, `actions`, `maxSteps` (clamped to `voice.autopilotMaxSteps`,
-1–100) and a miss counter. When the adapter is quiet (no user speech, open response, tool,
+adapter keeps one run: `step`, `actions`, `maxSteps` (`0` = unlimited by default; or clamped to `voice.autopilotMaxSteps`,
+`0–10000`, when a spoken or configured cap applies) and a miss counter. When the adapter is quiet (no user speech, open response, tool,
 batch, pending update or queued call) after a completed response or a `fast_act` batch,
 `#continue` schedules one pulse after `autopilotIntervalMs` (150–2000 ms). The pulse asks the
 web API for a fresh frame (`VisionStreamPump.captureNow`), then injects an

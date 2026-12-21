@@ -67,7 +67,7 @@ thinking voids the point. Frame, target and labels are passed as data with an in
 not to follow them.
 
 **Autopilot yields to the user.** An autopilot run needs an explicit `start_autopilot` call on
-the live vision route, is capped at `voice.autopilotMaxSteps` (at most 100) actions and steps,
+the live vision route, defaults to unlimited steps (`voice.autopilotMaxSteps = 0`) with optional per-run spoken or configured step caps (`1–10000`),
 and ends at once on speech, a typed command, any stop, pause, exit, route change, emergency
 stop, the physical pointer entering the territory, a stopped or stale feed, a confirmation
 request, three misses in a row or a voice error. After a stop, late tool calls (including those
