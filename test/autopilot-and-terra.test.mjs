@@ -58,6 +58,54 @@ test('Terra takes one frame with live provider, none effort and strict JSON only
   assert.equal(saved, 1);
 });
 
+test('Terra adapts when a provider rejects reasoningEffort none and surfaces real LLM errors', async () => {
+  // 1. Provider metadata lists efforts without 'none' (e.g. mag-chat) -> picks 'low' directly with generous maxTokens.
+  const calls1 = [];
+  const brain1 = new DshLlmSubBrain({
+    attachments: { saveImage: () => 'ref' },
+    llm: {
+      listModels: async () => [{ id: 'chatgpt-api/gpt-6.1-terra', reasoningEfforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }] }],
+      async *stream(args) { calls1.push(args); yield { type: 'text-delta', text: JSON.stringify(aim) }; },
+    },
+  }, () => ({ provider: 'mag-chat', model: 'chatgpt-api/gpt-6.1-terra', reasoningEffort: 'high', maxTokens: 1024 }));
+  assert.deepEqual(await brain1.groundPoint({ frame: { ...frame }, target: 'System' }), aim);
+  assert.equal(calls1.length, 1);
+  assert.equal(calls1[0].reasoningEffort, 'low');
+  assert.equal(calls1[0].maxTokens, 1024);
+
+  // 2. Provider throws UNSUPPORTED_REASONING_EFFORT on 'none' -> retries with fallback, caches working effort.
+  const calls2 = [];
+  const brain2 = new DshLlmSubBrain({
+    attachments: { saveImage: () => 'ref' },
+    llm: {
+      async *stream(args) {
+        calls2.push(args.reasoningEffort);
+        if (args.reasoningEffort === 'none' || args.reasoningEffort === 'minimal') {
+          const e = new Error(`provider does not support reasoning effort "${args.reasoningEffort}"`);
+          e.code = 'UNSUPPORTED_REASONING_EFFORT';
+          throw e;
+        }
+        yield { type: 'text-delta', text: JSON.stringify(aim) };
+      },
+    },
+  }, () => ({ provider: 'mag-chat', model: 'chatgpt-api/gpt-6.1-terra', reasoningEffort: 'high' }));
+  assert.deepEqual(await brain2.groundPoint({ frame: { ...frame }, target: 'Start' }), aim);
+  assert.deepEqual(calls2, ['none', 'minimal', 'low']);
+  assert.deepEqual(await brain2.groundPoint({ frame: { ...frame }, target: 'Start' }), aim);
+  assert.deepEqual(calls2, ['none', 'minimal', 'low', 'low'], 'cached working effort skips retries');
+
+  // 3. Real non-effort LLM error is surfaced honestly instead of claiming target not visible.
+  const brain3 = new DshLlmSubBrain({
+    attachments: { saveImage: () => 'ref' },
+    llm: {
+      async *stream() { yield { type: 'finish', reason: { kind: 'error' }, error: { message: 'quota exceeded' } }; },
+    },
+  }, () => ({ provider: 'mag-chat', model: 'chatgpt-api/gpt-6.1-terra', reasoningEffort: 'high' }));
+  const failed = await brain3.groundPoint({ frame: { ...frame }, target: 'Start' });
+  assert.equal(failed.found, false);
+  assert.match(failed.reason, /Terra model error:.*quota exceeded/);
+});
+
 function desktop() {
   const acts = [], targets = [];
   const orchestrator = new DesktopTaskOrchestrator({
