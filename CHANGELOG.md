@@ -2,6 +2,17 @@
 
 All notable changes to `dsh-skywing` will be documented in this file.
 
+## [0.1.1] - 2026-12-21
+
+### Fixed
+- **Conversation mode anti-premature-send silence stitching (`client.js`, `lib/voice-dashscope.js`)**:
+  - In `conversation` + `toggle` (open-mic) + `autoSend: true` mode, finalized clauses from upstream ASR (`gummy-realtime-v1`) are now held for the remaining configured `silenceMs` window instead of dispatching mid-sentence on ~0.8–1.2 s semantic pauses.
+  - Added lightweight `speech_state` VAD notifications (including under `bargeInMode: 'manual'`, without cluttering `status().events` or activity logs) so resuming speech immediately freezes the countdown, and a stray cough without new text cleanly re-arms it.
+  - Consecutive clauses stitch seamlessly (no extra spaces between CJK text; space inserted between ASCII words) with live Dock preview (`等待停顿拼接…` / `Waiting to send…`).
+  - Spoken stop commands (`barge_in` with `stop: true`), pause, exit, route switch, and voice errors immediately discard buffered text; push-to-talk (`hold`) keeps 0 ms release dispatch.
+- **Automated npm Trusted Publishing**: added `.github/workflows/publish.yml` (OIDC + SLSA provenance on GitHub Release).
+- **Tests**: 256 / 256 passing across all 11 offline suites (+2 regression tests covering client stitching & `speech_state`).
+
 ## [0.1.0] - 2026-12-21
 
 Initial open-source, maintainable release (MIT).

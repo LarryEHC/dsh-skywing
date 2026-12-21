@@ -36,8 +36,8 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 语音与实验性桌面控制�
    - **无长程复盘能力**：小脑目前每步为无状态请求且默认只带最近 **2 帧截图**，跨多步后容易遗忘先前尝试与失败原因，不会像多轮主脑那样持续复盘纠偏。
    - **UIA 卡片中心陷阱**：在网页/游戏界面里，提示词鼓励优先使用 UIA `som_id` 中心点，而很多商品/元素卡片的 UIA 中心落在卡片文字或空白处，并非真正的 `+` 购买按钮或小图标，容易“返回 `ok` 但实际没点中”并误判已完成。
    - **抢拍旧帧与动态布局偏移**：点完后很快截下一帧，网页切换动画未完成时容易误判未点中而多点一次；一批连发多个点击时，前几击若改变了页面布局，后续旧坐标会点歪；4K 屏缩放到 720p 也会损失小控件细节。
-3. **实时语音与停顿断句已知问题**
-   - **`对话+控屏` 模式下 `silenceMs` 仍可能提前发送**：在自由说（`toggle`）+ 自动发送（`autoSend: true`）下，百炼 `gummy-realtime-v1` 自身会在 ~0.8–1.2 秒语义停顿处主动下发 `completed`，早于你设置的 `2500ms` 静音阈值导致话没说完就被发出。**当前规避方案**：切为 **`按住说话（左 Ctrl）`**（松手才发，零抢发），或关闭 **`自动发送`**（多句自动拼接到 DSH 输入框后再按回车）。
+3. **实时语音与视频流已知边界**
+   - **`对话+控屏` 停顿拼接（已在 v0.1.1 修复抢发）**：在自由说（`toggle`）+ 自动发送下，客户端现已按 `silenceMs` 补足剩余停顿倒计时，说话期间自动冻结计时、多段自动拼接为完整一句后再发送；若在嘈杂/外放环境下仍推荐 **`按住说话（左 Ctrl）`**。
    - **`极速视频流` 模式**：由轻量实时语音模型主导规划时逻辑较弱，且连续视频帧 + 语音输出费用明显高于纯语音前台。
 4. **运行时、安全层与验证范围局限**
    - **PowerShell 运行时偏脆**：内置双屏执行器每次启动常驻 `powershell.exe` 现场 `Add-Type` 编译 C#，冷启动较慢、排错与恢复不如原生编译守护进程稳健。
@@ -179,7 +179,7 @@ npm test
 npm run bench
 ```
 
-前两项分别检查语法和运行 11 个套件共 254 项模拟执行器的离线测试：不启动 DeskDive，不发送任何鼠标键盘输入，不请求任何模型。基准需要两块屏幕和 DeskDive，可设置 `DESKDIVE_BINARY` 指向可执行文件；保持同一副屏场景稳定。每种执行器单独冷启动一次，随后执行 10 轮截图 + UIA，输出耗时、JPEG 字节数及控件数，不点击、不按键、不调用模型。`npm run test:live` 也会读取真实桌面，仅在获得许可后运行。
+前两项分别检查语法和运行 11 个套件共 256 项模拟执行器的离线测试：不启动 DeskDive，不发送任何鼠标键盘输入，不请求任何模型。基准需要两块屏幕和 DeskDive，可设置 `DESKDIVE_BINARY` 指向可执行文件；保持同一副屏场景稳定。每种执行器单独冷启动一次，随后执行 10 轮截图 + UIA，输出耗时、JPEG 字节数及控件数，不点击、不按键、不调用模型。`npm run test:live` 也会读取真实桌面，仅在获得许可后运行。
 
 ### 许可
 
@@ -201,7 +201,7 @@ Skywing is a Windows real-time voice front-end and experimental desktop-control 
 - **Known issues & limitations:**
   1. **Native secondary-display territory is still rough (experimental):** Windows foreground locks, mixed-DPI scaling (e.g., dual 4K @ 175%), popup/IME focus races, and occasional `Cursor unavailable` interrupts still make autonomous control noticeably less reliable than native DOM-aware browser agents or dedicated single-screen Rust tools.
   2. **Vision sub-brain memory & targeting gaps:** stateless 2-frame history (no multi-turn reflection across long runs), 720p downscaling from 4K, UIA `som_id` centers often hitting item cards instead of small `+`/buy buttons, fast post-click recaptures causing duplicate clicks, and multi-action batches drifting when dynamic UI shifts mid-batch.
-  3. **Premature submit in `conversation` free-talk mode:** DashScope `gummy-realtime-v1` emits `completed` on its own ~0.8–1.2 s semantic pauses even when `silenceMs` is set to `2500`. **Workaround today:** switch to **Push-to-talk (left Ctrl)** or disable **Auto send** (stitches utterances into the composer draft before you press Enter).
+  3. **Conversation free-talk pause stitching (fixed in v0.1.1):** client-side silence stitching now honors `silenceMs` across consecutive `gummy-realtime-v1` clauses and freezes while you keep speaking; **Push-to-talk (left Ctrl)** remains recommended in noisy / speaker-playback environments.
   4. **Latency, runtime & safety boundaries:** cloud visual round trips (1.5–5 s+) cannot drive fast-paced games; Live Vision Stream relies on a lightweight realtime model for planning and costs more; PowerShell 5.1 `Add-Type` compilation is heavier/more brittle than a compiled native daemon; safety checks are regex-based; tested primarily on one Windows 11 dual-4K machine with 254 offline simulated tests and no OSWorld/WindowsAgentArena score yet.
 - **Anticipated future risks & roadmap:** Windows/antivirus interference with `SendInput` or `Add-Type`, upstream realtime/vision API & reasoning-effort changes, and the physical ceiling of screenshot-only control on complex web/canvas apps. Planned v0.1.x work: client-side `conversation` silence-stitching buffer, multi-step reflection memory & post-click settle for the sub-brain, [Skywing-Bench-20](./docs/BENCHMARK-20.md) real-desktop scoring, semantic safety upgrades, and exploring a compiled native actuator.
 
@@ -298,6 +298,6 @@ Keep tiered confirmation enabled. Treat UI labels as untrusted. Never bypass `ne
 
 ### Development and license
 
-`npm run check` checks syntax. `npm test` runs 254 offline tests in eleven suites against simulated actuators: no DeskDive process, no mouse or keyboard input, no model requests. With two monitors, set `DESKDIVE_BINARY` if needed and run `npm run bench` on a stable desktop. The read-only benchmark reports one cold and ten warm capture + UIA samples per backend, including JPEG size and control counts. It sends no input or model requests. Both the benchmark and `npm run test:live` access real desktop contents; run only with permission.
+`npm run check` checks syntax. `npm test` runs 256 offline tests in eleven suites against simulated actuators: no DeskDive process, no mouse or keyboard input, no model requests. With two monitors, set `DESKDIVE_BINARY` if needed and run `npm run bench` on a stable desktop. The read-only benchmark reports one cold and ten warm capture + UIA samples per backend, including JPEG size and control counts. It sends no input or model requests. Both the benchmark and `npm run test:live` access real desktop contents; run only with permission.
 
 Skywing is [MIT licensed](./LICENSE). DeskDive is a separate MIT OR Apache-2.0 project. No DeskDive code or binary is bundled. See [NOTICE](./NOTICE).
