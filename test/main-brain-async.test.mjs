@@ -397,3 +397,18 @@ test('DSH 0.3 sessionController.prompt(request, signal): always supplies an Abor
   assert.equal(calls.length, 2);
   assert.equal(typeof calls[1].signal?.throwIfAborted, 'function');
 });
+
+test('DSH 0.3 WorkspaceEntity getters (title/path, no name) render human workspace labels and attach matching cwd to workspace', async t => {
+  const locations = [];
+  const entity = { id: 'ws-uuid-1234', get title() { return 'Work'; }, get path() { return 'C:/Projects/Work'; } };
+  const f = fixture(t, {
+    workspaceRegistry: { list: () => [entity] },
+    sessionController: { create(input) { locations.push(input); return { id: 'bound' }; } },
+  });
+  const cfg = await f.request('config');
+  assert.deepEqual(cfg.workspaces, [{ id: 'ws-uuid-1234', name: 'Work', path: 'C:/Projects/Work' }]);
+  // A custom folder matching a registered workspace resolves to its workspaceId so DSH attaches the session inside it.
+  await f.request('config', { mainBrain: { cwd: 'C:/Projects/Work' } });
+  await f.request('lock/create-and-acquire', { tabId: owner.tabId });
+  assert.deepEqual(locations, [{ workspaceId: 'ws-uuid-1234' }]);
+});
