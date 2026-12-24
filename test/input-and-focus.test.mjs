@@ -610,9 +610,13 @@ test('audit: voice identity names the real Gemini model and backend and never pr
     // Both can be switched in Settings without restarting the voice session.
     assert.match(prompt, /会话开始时的设置/);
   }
-  const deskdive = await start(DashScopeRealtimeVoice, () => normalizeConfig({ voice: { routeMode: 'conversation' } }));
+  // Standalone DashScope ASR has no prompt. Check the two conversation paths that still have one.
+  const deskdive = await start(GeminiLiveVoice, () => normalizeConfig({ voice: { kind: 'gemini-live', model: 'gemini-test-live', routeMode: 'conversation' } }));
   assert.match(deskdive, /路由=对话\+控屏，播报=小米 MiMo，.*控屏模式=DeskDive。/);
   assert.match(deskdive, /你是听写助手/);
+  const omni = await start(DashScopeRealtimeVoice, () => normalizeConfig({ voice: { routeMode: 'conversation', speechOutputMode: 'realtime' } }));
+  assert.match(omni, /路由=对话\+控屏，播报=Realtime 原生，.*控屏模式=DeskDive。/);
+  assert.match(omni, /你是听写助手/);
   assert.doesNotMatch(await start(DashScopeRealtimeVoice, { kind: 'dashscope-qwen-omni-realtime' }), /无感瞬借/);
   assert.equal(await start(DashScopeRealtimeVoice, () => normalizeConfig({ voice: { routeMode: 'escort_only' } })), undefined);
 });

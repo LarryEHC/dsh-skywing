@@ -2,6 +2,11 @@
 
 All notable changes to `dsh-skywing` will be documented in this file.
 
+## [0.1.2] - 2026-12-24
+
+- DashScope `conversation` with `mute` or `mimo` now uses the official, billed standalone real-time ASR service instead of an idle Omni session. Choose `voice.asrModel` in Voice settings (default `paraformer-realtime-v2`, or `fun-asr-realtime`, `gummy-realtime-v1` or a custom ID).
+- PCM is sent as masked binary WebSocket frames after `task-started`. Push-to-talk finishes the task on release and reconnects on demand for the next turn. Open-mic silence stitching, native realtime output and Gemini Live remain available.
+
 ## [0.1.1] - 2026-12-21
 
 ### Fixed

@@ -23,6 +23,7 @@ window.__ModuleLoader__.load({
       autoMonitor: '自动（全桌面 / 副屏）', primaryMonitor: '主屏', secondaryMonitor: '副屏', screens: '检测到的屏幕',
       cursorPause: '副屏领地状态', cursorInside: '物理鼠标在副屏，已暂停', cursorOutside: '未因鼠标暂停',
       voiceTitle: '语音会话', voiceDesc: '路由决定谁来听、谁来做；播报嘴决定谁来说。保存后在下一次连接生效。',
+      asrModel: '百炼实时语音识别模型', asrHint: '对话+控屏搭配静音或 MiMo 时使用，按百炼独立实时语音识别计费。', voiceError: '语音服务错误：', voiceNotice: '语音服务提示：',
       inputMode: '说话方式', bargeInMode: '打断方式', silenceMs: '思考停顿静音时长 (ms)', silenceHint: '1500ms 默认 / 2500ms 慢思考 / 4000ms 长停顿', routeMode: '默认路由', speechOutputMode: '默认播报嘴', autoSend: '自动发送', mimoVoice: 'MiMo 音色', mimoBaseUrl: 'MiMo 接口地址', mimoModel: 'MiMo 模型',
       routeVision: '极速视频流 (高帧率直驱)', videoFps: '视频帧率', visionLive: '视频流', visionPaused: '鼠标在副屏已停推',
       visionTargeting: '视频流瞄准方式', aimTerra: 'Terra 精准瞄准（推荐）', aimDirect: '极速直点（实时模型）',
@@ -82,6 +83,7 @@ window.__ModuleLoader__.load({
       autoMonitor: 'Automatic (full desktop / secondary)', primaryMonitor: 'Primary', secondaryMonitor: 'Secondary', screens: 'Detected monitors',
       cursorPause: 'Cursor territory', cursorInside: 'Paused: physical cursor on secondary display', cursorOutside: 'No cursor pause',
       voiceTitle: 'Voice session', voiceDesc: 'The route decides who listens and who acts; the speech output decides who talks. Applies on the next connection.',
+      asrModel: 'DashScope real-time ASR model', asrHint: 'Conversation + control with muted or MiMo output uses separately billed DashScope streaming ASR.', voiceError: 'Voice service error: ', voiceNotice: 'Voice service notice: ',
       inputMode: 'Input mode', bargeInMode: 'Interruption mode', silenceMs: 'Silence duration (ms)', silenceHint: '1500ms default / 2500ms thinking / 4000ms long pause', routeMode: 'Default route', speechOutputMode: 'Default speech output', autoSend: 'Auto send', mimoVoice: 'MiMo voice', mimoBaseUrl: 'MiMo base URL', mimoModel: 'MiMo model',
       routeVision: 'Live vision stream (fast direct)', videoFps: 'Video frame rate', visionLive: 'Live video', visionPaused: 'Stream paused: cursor on secondary display',
       visionTargeting: 'Vision targeting', aimTerra: 'Terra precision (recommended)', aimDirect: 'Direct (realtime model)',
@@ -612,14 +614,17 @@ window.__ModuleLoader__.load({
         if (type === 'autopilot') update({ autopilot: e });
         if (type === 'vision') update({ vision: e });
         if (type === 'desktop') update({ running: e.running });
+        if (type === 'action' && typeof e.text === 'string') {
+          const prefix = ['voiceError', 'voiceNotice'].find(key => e.text.startsWith(zh[key]));
+          if (prefix) e = { ...e, text: t(prefix) + e.text.slice(zh[prefix].length) };
+        }
         if (type === 'state') {
           update({ state: e.state });
           if (e.state === 'error' || e.state === 'idle') { clearStitch(false); userSpeaking = false; }
           if (e.state === 'error') {
             closeMic();
-            // The host prefixes the upstream reason in Chinese; show it verbatim when present.
             const last = snapshot.entries.at(-1);
-            const detail = last?.type === 'action' && typeof last.text === 'string' && last.text.startsWith('语音服务错误') ? last.text : '';
+            const detail = last?.type === 'action' && typeof last.text === 'string' && last.text.startsWith(t('voiceError')) ? last.text : '';
             update({ error: detail || t('errVoice') });
           }
         }
@@ -898,8 +903,10 @@ window.__ModuleLoader__.load({
           h('div', { className: 'hinted' }, field('autopilotMaxSteps', 'voice', 'autopilotMaxSteps', null, false, { type: 'number', min: 0, max: 10000, step: 1,
             onChange: e => change('voice', 'autopilotMaxSteps', Number(e.target.value)) }), h('small', null, t('autopilotMaxStepsHint'))),
           h('div', { className: 'hinted' }, field('videoFps', 'voice', 'videoFps', fpsOptions), h('small', null, t('visionHint'))),
-          field('kind', 'voice', 'kind', [{ id: kinds[0], name: 'DashScope · Qwen Omni' }, { id: kinds[1], name: 'Gemini Live' }]),
+          field('kind', 'voice', 'kind', [{ id: kinds[0], name: 'DashScope · Qwen Omni / ASR' }, { id: kinds[1], name: 'Gemini Live' }]),
           field('model', 'voice', 'model', presets[Number(gemini)], true),
+          !gemini && h('div', { className: 'hinted' }, field('asrModel', 'voice', 'asrModel',
+            ['paraformer-realtime-v2', 'fun-asr-realtime', 'gummy-realtime-v1'], true), h('small', null, t('asrHint'))),
           gemini ? field('proxy', 'voice', 'proxyUrl', null, false, { placeholder: 'http://127.0.0.1:18002' }) : field('region', 'voice', 'region', ['beijing', 'singapore']),
           !gemini && field('workspace', 'voice', 'workspaceId', null, false, { type: 'password', autoComplete: 'new-password', placeholder: t(dsCred?.workspaceIdConfigured ? 'detected' : 'empty') }),
           !gemini && field('speaker', 'voice', 'voice', ['Tina', 'Cherry', 'Ethan']),

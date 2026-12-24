@@ -14,6 +14,7 @@ import { MimoNarrator, SentenceSegmenter, mimoCredentialStatus, synthesizeMimo }
 
 const owner = { tabId: 'tab-A', sessionId: 'A' };
 const conversation = { ...owner, routeMode: 'conversation', speechOutputMode: 'mimo' };
+const asrSentence = (text, sentence_end = true) => ({ header: { event: 'result-generated' }, payload: { output: { sentence: { text, sentence_end } } } });
 const wav = Buffer.from('RIFF....WAVE').toString('base64');
 const response = () => Response.json({ choices: [{ message: { audio: { data: wav } } }] });
 function fixture(t) {
@@ -71,8 +72,18 @@ for (const kind of ['dashscope-qwen-omni-realtime', 'gemini-live']) {
           modelTurn: { parts: [{ inlineData: { data: 'AAA=' } }] } } });
         receive({ toolCall: { functionCalls: [{ name: 'run_desktop_task', id: 'x' }] } });
         receive({ serverContent: { inputTranscription: { text: '别点了' }, turnComplete: true } });
+      } else if (!realtime) {
+        assert.equal(setup.header.action, 'run-task');
+        assert.equal(setup.payload.task, 'asr');
+        assert.ok(!('tools' in setup.payload) && !('modalities' in setup.payload));
+        receive({ header: { event: 'task-started' } });
+        receive(asrSentence('打', false));
+        receive(asrSentence('打开'));
+        receive({ type: 'response.audio.delta', delta: 'AAA=' });
+        receive({ type: 'response.function_call_arguments.done', name: 'run_desktop_task', call_id: 'x' });
+        receive(asrSentence('stop'));
       } else {
-        assert.deepEqual(setup.session.modalities, realtime ? ['text', 'audio'] : ['text']);
+        assert.deepEqual(setup.session.modalities, ['text', 'audio']);
         assert.deepEqual(setup.session.tools, []);
         receive({ type: 'conversation.item.input_audio_transcription.delta', delta: '打' });
         receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: '打开' });
@@ -180,7 +191,8 @@ test('owner SSE receives retained utterance and disconnect stops voice and deskt
   } });
   const { api, post, url, actuator } = await host(t, {}, { voice, graceMs: 150 });
   await post('lock/acquire', conversation); await post('voice/start', owner);
-  receive(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', transcript: '读一下' }));
+  receive(JSON.stringify({ header: { event: 'task-started' } }));
+  receive(JSON.stringify(asrSentence('读一下')));
   const other = (await fetch(url + 'events?tabId=other')).body.getReader();
   const decoder = new TextDecoder();
   const publicState = decoder.decode((await other.read()).value);
@@ -309,15 +321,20 @@ test('stop words: true commands stop, ordinary sentences with 停/取消 pass th
   for (const x of ['停', '停！', ' 别点了 ', '停止控屏', 'stop', 'Stop.', '取消任务', '帮我马上停下鼠标']) assert.equal(isStopCommand(x), true, x);
   for (const x of ['帮我查一下附近停车场', '把暂停的视频继续播放', '取消这个注释', 'stop the music after this song']) assert.equal(isStopCommand(x), false, x);
   assert.equal(isStopCommand('停', false), false, 'a partial "停" may still become 停车场');
-  for (const kind of ['dashscope-qwen-omni-realtime', 'gemini-live']) {
+  for (const [kind, speechOutputMode] of [['dashscope-qwen-omni-realtime', 'realtime'], ['dashscope-qwen-omni-realtime', 'mimo'], ['gemini-live', 'mimo']]) {
     let receive, stops = 0; const events = [];
-    const voice = new DashScopeRealtimeVoice({ ...fixture(t), config: { kind, routeMode: 'conversation' }, orchestrator: { emergencyStop() { stops++; } },
+    const voice = new DashScopeRealtimeVoice({ ...fixture(t), config: { kind, routeMode: 'conversation', speechOutputMode }, orchestrator: { emergencyStop() { stops++; } },
       connect: (_, __, handlers) => { receive = data => handlers.message(JSON.stringify(data)); return { send() {}, close() {} }; } });
     voice.subscribe(e => events.push(e));
     await voice.start(owner);
+    const asr = kind !== 'gemini-live' && speechOutputMode !== 'realtime';
+    if (asr) receive({ header: { event: 'task-started' } });
     const say = (deltas) => {
       if (kind === 'gemini-live') deltas.forEach((text, i) => receive({ serverContent: { inputTranscription: { text }, turnComplete: i === deltas.length - 1 } }));
-      else {
+      else if (asr) {
+        for (let i = 1; i <= deltas.length; i++) receive(asrSentence(deltas.slice(0, i).join(''), false));
+        receive(asrSentence(deltas.join('')));
+      } else {
         for (const delta of deltas) receive({ type: 'conversation.item.input_audio_transcription.delta', delta });
         receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: deltas.join('') });
       }
@@ -391,7 +408,7 @@ test('aborted main turn stops MiMo narration and returns the dock to idle', { ti
   await reader.cancel();
 });
 
-test('qwen3.8 omits voice in muted-ear mode and maps legacy Cherry to Tina in realtime mode', async t => {
+test('conversation omits Omni for MiMo, maps legacy Cherry to Tina for realtime, and keeps muted butler on Omni', async t => {
   const sent = [];
   const connect = async () => ({ send: p => sent.push(p), close() {} });
   const base = fixture(t);
@@ -402,8 +419,12 @@ test('qwen3.8 omits voice in muted-ear mode and maps legacy Cherry to Tina in re
   });
   const muted = make('mimo');
   await muted.start({ sessionId: 's1' });
-  assert.equal(sent[0].session.turn_detection.create_response, false);
-  assert.equal('voice' in sent[0].session, false, 'muted-ear omits voice field');
+  assert.equal(sent[0].header.action, 'run-task');
+  assert.equal('session' in sent[0], false, 'no Omni session or create_response override');
+  assert.equal('voice' in sent[0].payload, false, 'ASR has no voice field');
+  await muted.stop();
+  await muted.start({ routeMode: 'realtime_butler', speechOutputMode: 'mimo' });
+  assert.equal('voice' in sent.at(-1).session, false, 'muted Omni still omits voice field');
   await muted.stop();
   sent.length = 0;
   const rt = make('realtime');
@@ -412,7 +433,7 @@ test('qwen3.8 omits voice in muted-ear mode and maps legacy Cherry to Tina in re
   await rt.stop();
 });
 
-function loadClient({ AudioContext, fetch: fetchImpl, sessions } = {}) {
+function loadClient({ AudioContext, fetch: fetchImpl, sessions, lang } = {}) {
   const slots = [], streams = [], effects = [], posts = [], media = { opened: 0 };
   let plugin, latest;
   const react = {
@@ -438,7 +459,7 @@ function loadClient({ AudioContext, fetch: fetchImpl, sessions } = {}) {
     fetch: async (url, req) => { posts.push([url, req.body instanceof ArrayBuffer ? req.body : JSON.parse(req.body ?? 'null')]); return fetchImpl ? fetchImpl(url, req) : Response.json({ ok: true }); },
   });
   let dict;
-  plugin.apply({ effect: fn => fn(), locale: { register(_, d) { dict = d; }, bind: () => () => undefined }, sessions,
+  plugin.apply({ effect: fn => fn(), locale: { register(_, d) { dict = d; }, bind: () => key => dict[lang]?.[key] }, sessions,
     slots: { inject: (_, fn) => fn(), register: (props, render) => slots.push({ ...props, render }) } });
   const button = (sessionId, extra = {}) => slots[2].render({ sessionId, ...extra });
   return { slots, streams, effects, posts, media, keys, dict, button, state: () => latest, stream: streams[0] };
@@ -646,8 +667,10 @@ test('speech pacing config and hot lock overrides: validation, manual VAD, hold 
   await post('voice/clear', { tabId: 'other' }, 409);
   await post('voice/clear', owner); await post('voice/commit', owner);
   assert.deepEqual(sent.slice(-3).map(x => x.type), ['input_audio_buffer.clear', 'input_audio_buffer.commit', 'response.create']);
-  await post('lock/options', conversation); await post('voice/start', owner); await post('voice/commit', owner);
+  await post('lock/options', { ...conversation, speechOutputMode: 'realtime' }); await post('voice/start', owner); await post('voice/commit', owner);
   assert.equal(sent.at(-1).type, 'input_audio_buffer.commit');
+  await post('lock/options', conversation); await post('voice/start', owner); await post('voice/commit', owner);
+  assert.equal(sent.at(-1).header.action, 'run-task', 'no audio means no ASR finish-task');
 });
 
 test('Gemini butler: tool round trip, toggle pacing and cancellable hold boundaries', async t => {
@@ -1159,6 +1182,35 @@ test('client: every label on the page, dock and composer button is localized (no
   assert.ok(Object.values(c.dict.en).every(v => typeof v === 'string' && v.trim() && !/[\u4e00-\u9fff]/.test(v)));
 });
 
+test('client: standalone ASR settings are bilingual, support custom IDs and stay out of Gemini', () => {
+  for (const lang of ['zh', 'en']) {
+    const c = loadHost({ lang });
+    const state = panelState('voice', { lock: { locked: false }, state: 'idle', entries: [], main: 'idle' });
+    const render = voice => c.render('settings.section', {}, state.map((value, i) => i === 2 ? { voice } : value));
+    const label = view => c.find(view, n => n.type === 'label' && n.children[0] === c.dict[lang].asrModel)[0];
+    const view = render({ ...conversation, asrModel: 'fun-asr-realtime' });
+    const select = c.find(label(view), n => n.type === 'select')[0];
+    assert.deepEqual(Array.from(select.children, n => n.props.value), ['', 'paraformer-realtime-v2', 'fun-asr-realtime', 'gummy-realtime-v1']);
+    assert.equal(select.props.value, 'fun-asr-realtime');
+    assert.ok(c.text(view).includes(c.dict[lang].asrHint));
+    const custom = render({ asrModel: 'custom-id' });
+    assert.equal(c.find(label(custom), n => n.type === 'input')[0].props.value, 'custom-id');
+    assert.equal(label(render({ kind: 'gemini-live' })), undefined);
+    if (lang === 'en') {
+      assert.match(c.text(view), /DashScope real-time ASR model.*separately billed/);
+      assert.doesNotMatch(c.text(view) + c.text(custom), /\p{Script=Han}/u);
+      const client = loadClient({ lang });
+      client.stream.onopen(); client.slots[3].render({ sessionId: 'A' });
+      client.stream.send('action', { type: 'action', text: '语音服务提示：ASR finish-task failed' });
+      assert.equal(client.state().subtitle, 'Voice service notice: ASR finish-task failed');
+      client.stream.send('action', { type: 'action', text: '语音服务错误：InvalidParameter: Model unavailable' });
+      client.stream.send('state', { state: 'error' });
+      assert.equal(client.state().error, 'Voice service error: InvalidParameter: Model unavailable');
+      assert.doesNotMatch(JSON.stringify(client.state().entries), /\p{Script=Han}/u);
+    } else assert.match(c.text(view), /百炼实时语音识别模型.*计费/);
+  }
+});
+
 test('client: composer button is a single control with the mark, lit only while it controls; dock dot follows state', () => {
   const c = loadHost();
   const button = rt => c.render('conversation.input.right', { sessionId: 'A' }, [rt]).children[0];
@@ -1309,7 +1361,7 @@ test('voice emits lightweight speech_state even in manual barge-in without pollu
   const { voice, receive } = socketFixture(t, { voice: { routeMode: 'conversation', bargeInMode: 'manual', silenceMs: 2500 } });
   const seen = [];
   voice.subscribe(e => seen.push(e));
-  await voice.start({ sessionId: 'A', routeMode: 'conversation', bargeInMode: 'manual', silenceMs: 2500 });
+  await voice.start({ sessionId: 'A', routeMode: 'conversation', speechOutputMode: 'realtime', bargeInMode: 'manual', silenceMs: 2500 });
   receive({ type: 'input_audio_buffer.speech_started' });
   receive({ type: 'input_audio_buffer.speech_stopped' });
   receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: '停止' });

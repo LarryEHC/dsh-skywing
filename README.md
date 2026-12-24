@@ -4,9 +4,9 @@
 
 [English](#english) · [架构](./docs/ARCHITECTURE.md) · [安全模型](./docs/SECURITY.md) · [真机验收表](./docs/BENCHMARK-20.md) · [更新日志](./CHANGELOG.md) · [MIT](./LICENSE) · [第三方声明](./NOTICE)
 
-> **v0.1.0 坦诚定位与现状说明（先上线可维护版本）**
+> **v0.1.2 定位与现状说明**
 >
-> - **当前最佳定位：DSH 的「实时语音主脑前台」**——尤其是 **`对话+控屏（主脑前台）`**（阿里云百炼 `gummy-realtime-v1` 高精度中英语音转写 + DSH 顶级主脑 + 小米 MiMo 免费播报 / 静音 + `按住说话` 抗串麦 + 全量运行记录自动落盘与搜索）以及 **`实时管家` + 后台主脑异步参谋**。
+> - **当前最佳定位：DSH 的「实时语音主脑前台」**——尤其是 **`对话+控屏（主脑前台）`**（阿里云百炼独立实时语音识别 + DSH 顶级主脑 + 小米 MiMo 免费播报 / 静音 + `按住说话` 抗串麦 + 全量运行记录自动落盘与搜索）以及 **`实时管家` + 后台主脑异步参谋**。
 > - **⚠️ 明确声明：「副屏双光标领地」与「全自动视觉控屏」目前属于高度实验性能力，已知问题较多**，并非本版本的稳定卖点（见下方「已知问题与局限」与「后续可能遇到的问题」）。
 > - 本仓库以 **MIT** 开源，零构建、零新增 npm 依赖，欢迎自用与共建迭代。
 
@@ -17,15 +17,15 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 语音与实验性桌面控制�
 ### 我们现在的做法与实现方式
 
 1. **最稳的主线：高精度实时语音主脑前台（推荐主力用法）**
-   - 通过零依赖手写 RFC 6455 WebSocket（支持 HTTP CONNECT 代理）直连 **阿里云百炼（`qwen3.8-omni-flash-realtime` / `gummy-realtime-v1`）** 或 **Google Gemini Live**；
-   - 在 **`对话+控屏（主脑前台）`** 路由下，不推视频帧、不让实时模型抢答（`create_response: false`），只把高精度流式识别结果送入 DSH 当前对话主脑；回复可由 **小米 MiMo** 免费逐句朗读或静音，按住左 `Ctrl` 说话时松手零音频上传（日常语音成本约 `0.1–0.2 元/天`）。
+   - 通过零依赖 RFC 6455 WebSocket 连接**阿里云百炼**或 **Google Gemini Live**。
+   - **v0.1.2 起**，选择百炼时，`对话+控屏`（`conversation`）搭配静音（`mute`）或 MiMo（`mimo`）会使用百炼官方**独立实时语音识别（按服务计费）**，不再打开 Omni 会话。识别结果由 DSH 主脑处理。在「实时语音」中可设置 `voice.asrModel`（默认 `paraformer-realtime-v2`，可选 `fun-asr-realtime` 等）。选择原生播报（`realtime`）仍用 Qwen Omni，Gemini Live 不变。
    - 在 **`实时管家`** 路由下，实时语音负责 0.3s 极速对话，联网搜索、读写代码与插件调用则通过 `ask_main_brain` 异步派发给 **后台主脑参谋部**，前台不卡顿。
    - **全量运行记录（M8）**：所有字幕、主脑往来、小脑思考、瞄准坐标、执行投递与报错自动脱敏写入本机 `.jsonl` + `.md`，内置 **运行记录** 页支持跨会话检索与一键导出。
 2. **实验性支线：Trinity 三层控屏与内置副屏双光标领地**
    - 按 **DSH 主脑（规划） / 视觉小脑 + UIA（定位） / 执行器（落地）** 三层解耦，每层可自由换模型或换执行器；
    - 内置 Windows PowerShell 5.1 + C# Win32 原生执行器（[lib/dual-monitor.cs](./lib/dual-monitor.cs)），试图通过副屏边界隔离、物理鼠标优先让路、四档焦点策略（`无感瞬借` / `焦点驻留` / `接管鼠标` / `纯无焦点`）和批处理原子焦点保持实现“主屏办公、副屏 AI 操作”，无需安装外部软件；同时也保留了 [DeskDive](https://github.com/lymvista/DeskDive) MCP 执行器适配。
 
-### 坦诚披露：目前遇到的问题与已知局限（v0.1.0）
+### 坦诚披露：目前遇到的问题与已知局限
 
 我们不隐藏短板，以下都是真机高强度实测中真实暴露的问题：
 
@@ -42,7 +42,7 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 语音与实验性桌面控制�
 4. **运行时、安全层与验证范围局限**
    - **PowerShell 运行时偏脆**：内置双屏执行器每次启动常驻 `powershell.exe` 现场 `Add-Type` 编译 C#，冷启动较慢、排错与恢复不如原生编译守护进程稳健。
    - **安全层偏基础**：高危拦截目前依赖关键词正则（非深度语义判断）；`fast_act` 不读 UIA 控件；Windows 下本地运行记录目录权限继承父文件夹 ACL。
-   - **单机验证覆盖有限**：目前主要在 Windows 11 双 4K 175% 缩放单机实测，254 项自动化测试均为模拟执行器的离线测试，**尚未跑过 OSWorld / WindowsAgentArena 等公开基准**。
+   - **单机验证覆盖有限**：目前主要在 Windows 11 双 4K 175% 缩放单机实测，自动化回归使用模拟执行器离线运行，**尚未跑过 OSWorld / WindowsAgentArena 等公开基准**。
 
 ### 后续可能会遇到的问题与演进路线
 
@@ -52,7 +52,7 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 语音与实验性桌面控制�
   - 强动态 Web / Canvas / 现代桌面应用仅靠截屏 + UIA 存在物理精度与延迟上限（需 DOM/应用级协议才能根治）；
   - 第三方模型中转的延迟波动会直接拖慢每步控屏节奏。
 - **规划中的维护与改进方向（v0.1.x+）**：
-  1. **前台语音体验打磨**：为 `对话+控屏` 增加客户端静音拼接缓冲，让 `silenceMs` 真正压住 `gummy-realtime-v1` 提前断句；
+  1. **前台语音体验打磨**：在不同识别模型下优化 `对话+控屏` 的停顿拼接和发送延迟；
   2. **视觉小脑升级**：引入跨步复盘记忆轨迹、点后渲染缓冲、去除盲目迷信 UIA 卡片中心、要求核验画面变化再报完成；
   3. **数据化验收**：持续用 [docs/BENCHMARK-20.md](./docs/BENCHMARK-20.md) 跑真机成功率与延迟统计；
   4. **长期底层探索**：将安全层升级为结合真实控件语义的校验，并评估编译型原生执行器替代 PowerShell `Add-Type`。
@@ -61,7 +61,7 @@ Skywing 是 DeepSeek Harness（DSH）的 Windows 语音与实验性桌面控制�
 
 - **独立页面**：左侧栏 **更多 → Skywing 控屏与语音**，与插件市场、技能、画廊并列。同一面板也在 **设置 → Skywing 控屏与语音** 和插件卡片里。
 - **Trinity 三层**：DSH 主脑规划，视觉小脑看图定位，执行器落地。三者各自可换，互不越权。
-- **五种语音路由**：实时管家、极速视频流、对话 + MiMo、直连小脑、陪伴。百炼 Qwen Omni 与 Gemini Live 二选一。
+- **五种语音路由**：实时管家、极速视频流、对话 + MiMo、直连小脑、陪伴。百炼（独立 ASR 或 Qwen Omni）与 Gemini Live 二选一。
 - **极速视频流**：以 0.5 / 1 / 2 FPS 把屏幕画面连续送给实时模型，模型用 `fast_act` 点击、拖动、按键。点击和拖动默认由 Terra 单帧精准瞄准（`reasoningEffort: "none"`），可随时切回极速直点。
 - **自动驾驶个人助手**：多步目标交给 `start_autopilot`，Skywing 每步补拍最新画面推动模型连续执行，直到完成、卡住、到达步数上限或你开口为止。副屏点击处显示十字准星和来源标签（Terra / UIA / Fast）。
 - **副屏双光标领地**：AI 只在副屏动作，你的鼠标留在主屏；鼠标进入副屏即暂停。
@@ -179,7 +179,7 @@ npm test
 npm run bench
 ```
 
-前两项分别检查语法和运行 11 个套件共 256 项模拟执行器的离线测试：不启动 DeskDive，不发送任何鼠标键盘输入，不请求任何模型。基准需要两块屏幕和 DeskDive，可设置 `DESKDIVE_BINARY` 指向可执行文件；保持同一副屏场景稳定。每种执行器单独冷启动一次，随后执行 10 轮截图 + UIA，输出耗时、JPEG 字节数及控件数，不点击、不按键、不调用模型。`npm run test:live` 也会读取真实桌面，仅在获得许可后运行。
+前两项分别检查语法和运行 12 个套件共 267 项离线测试：不启动 DeskDive，不发送任何鼠标键盘输入，不请求任何模型。基准需要两块屏幕和 DeskDive，可设置 `DESKDIVE_BINARY` 指向可执行文件；保持同一副屏场景稳定。每种执行器单独冷启动一次，随后执行 10 轮截图 + UIA，输出耗时、JPEG 字节数及控件数，不点击、不按键、不调用模型。`npm run test:live` 也会读取真实桌面，仅在获得许可后运行。
 
 ### 许可
 
@@ -187,29 +187,30 @@ Skywing 以 [MIT](./LICENSE) 许可发布。DeskDive 是独立项目，采用 MI
 
 ## English
 
-> **v0.1.0 Honest Positioning & Status (Maintainable Initial Release)**
+> **v0.1.2 Positioning & Status**
 >
-> - **Current best positioning: a real-time voice front-end for DeepSeek Harness (DSH)** — especially **Conversation + Control (`conversation`)** (DashScope `gummy-realtime-v1` high-accuracy streaming ASR + your DSH planner + optional free Xiaomi MiMo narration / mute + push-to-talk + full JSONL/Markdown activity logs) and **Realtime Butler** with asynchronous background main-brain delegation.
-> - **⚠️ Explicit disclaimer: Secondary-display territory (native dual-monitor) and autonomous visual desktop control are currently highly experimental and have significant known issues** — they are NOT yet a rock-solid selling point of v0.1.0 (see **Known Issues & Limitations** below).
+> - **Current best positioning: a real-time voice front-end for DeepSeek Harness (DSH)** — especially **Conversation + Control (`conversation`)** (DashScope standalone streaming ASR + your DSH planner + optional free Xiaomi MiMo narration / mute + push-to-talk + full JSONL/Markdown activity logs) and **Realtime Butler** with asynchronous background main-brain delegation.
+> - **⚠️ Explicit disclaimer: Secondary-display territory (native dual-monitor) and autonomous visual desktop control are currently highly experimental and have significant known issues** — see **Known Issues & Limitations** below.
 > - MIT licensed, zero build step, zero added npm dependencies.
 
 Skywing is a Windows real-time voice front-end and experimental desktop-control plugin for DeepSeek Harness (DSH). Drive your DSH planner with low-latency streaming voice, and optionally enable experimental desktop observation/control via DeskDive or the built-in PowerShell/C# dual-monitor backend.
 
-### Current approach, known issues & future risks (v0.1.0)
+### Current approach, known issues & future risks
 
-- **How it works today:** zero-dependency RFC 6455 WebSocket client (with fail-closed HTTP CONNECT proxy support) for DashScope (`qwen3.8-omni-flash-realtime` / `gummy-realtime-v1`) and Gemini Live; Trinity 3-layer split (DSH planner / vision sub-brain + Windows UIA / actuator); built-in PowerShell 5.1 + C# Win32 secondary-display worker (`lib/dual-monitor.cs`) plus optional DeskDive MCP integration; automatic redacted JSONL + Markdown activity logging (`lib/recorder.js`).
+- **Since v0.1.2**, DashScope `conversation` with `mute` or `mimo` uses Alibaba Cloud’s official, billed standalone real-time ASR instead of opening an Omni session. DSH handles the transcript. Set `voice.asrModel` on the Voice tab (`paraformer-realtime-v2` by default, or `fun-asr-realtime` and other supported IDs). Native `realtime` output still uses Qwen Omni. Gemini Live is unchanged.
+- **How it works today:** zero-dependency RFC 6455 WebSocket client (with fail-closed HTTP CONNECT proxy support) for DashScope and Gemini Live; Trinity 3-layer split (DSH planner / vision sub-brain + Windows UIA / actuator); built-in PowerShell 5.1 + C# Win32 secondary-display worker (`lib/dual-monitor.cs`) plus optional DeskDive MCP integration; automatic redacted JSONL + Markdown activity logging (`lib/recorder.js`).
 - **Known issues & limitations:**
   1. **Native secondary-display territory is still rough (experimental):** Windows foreground locks, mixed-DPI scaling (e.g., dual 4K @ 175%), popup/IME focus races, and occasional `Cursor unavailable` interrupts still make autonomous control noticeably less reliable than native DOM-aware browser agents or dedicated single-screen Rust tools.
   2. **Vision sub-brain memory & targeting gaps:** stateless 2-frame history (no multi-turn reflection across long runs), 720p downscaling from 4K, UIA `som_id` centers often hitting item cards instead of small `+`/buy buttons, fast post-click recaptures causing duplicate clicks, and multi-action batches drifting when dynamic UI shifts mid-batch.
-  3. **Conversation free-talk pause stitching (fixed in v0.1.1):** client-side silence stitching now honors `silenceMs` across consecutive `gummy-realtime-v1` clauses and freezes while you keep speaking; **Push-to-talk (left Ctrl)** remains recommended in noisy / speaker-playback environments.
-  4. **Latency, runtime & safety boundaries:** cloud visual round trips (1.5–5 s+) cannot drive fast-paced games; Live Vision Stream relies on a lightweight realtime model for planning and costs more; PowerShell 5.1 `Add-Type` compilation is heavier/more brittle than a compiled native daemon; safety checks are regex-based; tested primarily on one Windows 11 dual-4K machine with 254 offline simulated tests and no OSWorld/WindowsAgentArena score yet.
-- **Anticipated future risks & roadmap:** Windows/antivirus interference with `SendInput` or `Add-Type`, upstream realtime/vision API & reasoning-effort changes, and the physical ceiling of screenshot-only control on complex web/canvas apps. Planned v0.1.x work: client-side `conversation` silence-stitching buffer, multi-step reflection memory & post-click settle for the sub-brain, [Skywing-Bench-20](./docs/BENCHMARK-20.md) real-desktop scoring, semantic safety upgrades, and exploring a compiled native actuator.
+  3. **Conversation free-talk pause stitching (fixed in v0.1.1):** client-side silence stitching now honors `silenceMs` across consecutive ASR clauses and freezes while you keep speaking; **Push-to-talk (left Ctrl)** remains recommended in noisy / speaker-playback environments.
+  4. **Latency, runtime & safety boundaries:** cloud visual round trips (1.5–5 s+) cannot drive fast-paced games; Live Vision Stream relies on a lightweight realtime model for planning and costs more; PowerShell 5.1 `Add-Type` compilation is heavier/more brittle than a compiled native daemon; safety checks are regex-based; tested primarily on one Windows 11 dual-4K machine with offline simulated tests and no OSWorld/WindowsAgentArena score yet.
+- **Anticipated future risks & roadmap:** Windows/antivirus interference with `SendInput` or `Add-Type`, upstream realtime/vision API & reasoning-effort changes, and the physical ceiling of screenshot-only control on complex web/canvas apps. Planned v0.1.x work: `conversation` silence tuning across ASR models, multi-step reflection memory & post-click settle for the sub-brain, [Skywing-Bench-20](./docs/BENCHMARK-20.md) real-desktop scoring, semantic safety upgrades, and exploring a compiled native actuator.
 
 ### At a glance
 
 - **Its own page**: sidebar **More → Skywing Control**, beside the plugin market, skills and gallery. The same panel also lives under **Settings → Skywing Control** and on the plugin card.
 - **Trinity**: the DSH planner plans, a vision sub-brain grounds, an actuator acts. Each layer is replaceable and none reaches into another.
-- **Five voice routes**: Realtime Butler, Live Vision Stream, Conversation + MiMo, Direct Sub-Brain and Escort, over DashScope Qwen Omni or Gemini Live.
+- **Five voice routes**: Realtime Butler, Live Vision Stream, Conversation + MiMo, Direct Sub-Brain and Escort, over DashScope (standalone ASR or Qwen Omni) or Gemini Live.
 - **Live vision stream**: screen frames reach the realtime model at 0.5, 1 or 2 FPS, and the model acts through `fast_act`. Clicks and drags are grounded by default with one single-shot Terra call (`reasoningEffort: "none"`); direct coordinates are one switch away.
 - **Autopilot personal assistant**: multi-step goals go to `start_autopilot`, and Skywing pulses the model with a fresh frame after every step until the goal is done, stuck, out of steps or you speak. Clicks on the secondary display show a crosshair reticle with its source (Terra / UIA / Fast).
 - **Secondary-display territory**: the AI acts only on the secondary display while your pointer stays on the primary; entering the secondary display pauses it.
@@ -298,6 +299,6 @@ Keep tiered confirmation enabled. Treat UI labels as untrusted. Never bypass `ne
 
 ### Development and license
 
-`npm run check` checks syntax. `npm test` runs 256 offline tests in eleven suites against simulated actuators: no DeskDive process, no mouse or keyboard input, no model requests. With two monitors, set `DESKDIVE_BINARY` if needed and run `npm run bench` on a stable desktop. The read-only benchmark reports one cold and ten warm capture + UIA samples per backend, including JPEG size and control counts. It sends no input or model requests. Both the benchmark and `npm run test:live` access real desktop contents; run only with permission.
+`npm run check` checks syntax. `npm test` runs 268 offline tests in twelve suites against simulated actuators: no DeskDive process, no mouse or keyboard input, no model requests. With two monitors, set `DESKDIVE_BINARY` if needed and run `npm run bench` on a stable desktop. The read-only benchmark reports one cold and ten warm capture + UIA samples per backend, including JPEG size and control counts. It sends no input or model requests. Both the benchmark and `npm run test:live` access real desktop contents; run only with permission.
 
 Skywing is [MIT licensed](./LICENSE). DeskDive is a separate MIT OR Apache-2.0 project. No DeskDive code or binary is bundled. See [NOTICE](./NOTICE).

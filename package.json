@@ -1,6 +1,6 @@
 {
   "name": "dsh-skywing",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Real-time voice front-end and experimental desktop-control plugin for DeepSeek Harness (DSH): streaming DashScope / Gemini Live ASR, main-brain staff, Xiaomi MiMo narration, full activity logs, and experimental DeskDive / dual-monitor desktop control.",
   "author": "LarryEHC (东亚重工)",
   "license": "MIT",
@@ -74,7 +74,7 @@
   },
   "scripts": {
     "check": "node --input-type=module -e \"import {readdirSync} from 'node:fs'; import {execFileSync} from 'node:child_process'; for(const file of ['client.js', ...['lib','test','scripts'].flatMap(d=>readdirSync(d).filter(f=>/\\.m?js$/.test(f)).map(f=>d+'/'+f))]) execFileSync(process.execPath,['--check',file],{stdio:'inherit'})\"",
-    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs test/voice-and-web-api.test.mjs test/session-lock-and-mimo.test.mjs test/dual-monitor.test.mjs test/dual-monitor-native.test.mjs test/vision-stream.test.mjs test/main-brain-async.test.mjs test/autopilot-and-terra.test.mjs test/input-and-focus.test.mjs test/recorder-and-logs.test.mjs",
+    "test": "node --test test/safety-and-mutex.test.mjs test/subbrain-and-loop.test.mjs test/voice-and-web-api.test.mjs test/session-lock-and-mimo.test.mjs test/dual-monitor.test.mjs test/dual-monitor-native.test.mjs test/vision-stream.test.mjs test/main-brain-async.test.mjs test/autopilot-and-terra.test.mjs test/input-and-focus.test.mjs test/recorder-and-logs.test.mjs test/dashscope-asr.test.mjs",
     "bench": "node scripts/benchmark-actuators.mjs",
     "test:live": "node --test test/uia-and-deskdive.live.test.mjs"
   }
