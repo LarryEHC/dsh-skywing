@@ -2,6 +2,16 @@
 
 All notable changes to `dsh-skywing` will be documented in this file.
 
+## [0.1.3] - 2026-12-26
+
+### Fixed
+- **Hold-to-talk single prompt per hold (`lib/voice-dashscope.js`, `client.js`)**: standalone DashScope ASR now buffers finalized clauses plus the post-release tail and emits one combined prompt on `task-finished` (with a 1,200 ms stable-final fallback timer that cancels if speech resumes).
+- **Immediate spoken emergency stop on partials (`lib/voice-dashscope.js`)**: standalone ASR checks partial transcripts for stop commands (`别点了` / `停止`) before waiting for `sentence_end`, absorbing any revised final without double-triggering.
+- **Accurate open-mic `silenceMs` & 60 s cut protection (`lib/voice-dashscope.js`, `client.js`)**: caps toggle-mode server VAD at 800 ms and credits only actually observed unchanged-text silence (≤ 800 ms), so normal pauses match the configured `silenceMs` without double-counting and Paraformer's 60-second forced segment cuts still receive the full client-side stitching window instead of sending prematurely.
+- **Standalone ASR handshake watchdogs (`lib/voice-dashscope.js`)**: adds 9 s `task-started` and 6 s `task-finished` timeouts so silent sockets cleanly transition to `error` and allow restart instead of stalling.
+- **Hygiene & docs**: adds `voice.asrModel` to `config.example.json`, derives DeskDive `clientInfo.version` from `package.json`, documents the standalone ASR endpoint in `docs/ARCHITECTURE.md` and `docs/SECURITY.md`.
+- **Tests**: **277 / 277** passing across all 12 offline suites.
+
 ## [0.1.2] - 2026-12-24
 
 - DashScope `conversation` with `mute` or `mimo` now uses the official, billed standalone real-time ASR service instead of an idle Omni session. Choose `voice.asrModel` in Voice settings (default `paraformer-realtime-v2`, or `fun-asr-realtime`, `gummy-realtime-v1` or a custom ID).
