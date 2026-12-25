@@ -1325,24 +1325,33 @@ test('ASR client sends one prompt for multiple hold clauses plus the post-releas
   assert.deepEqual(prompts, ['打开项目read me']);
 });
 
-test('ASR client only waits for residual toggle silence, including after speech resumes; Omni keeps 600ms credit', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const config = { inputMode: 'toggle', silenceMs: 1500 };
-  const normal = await conversationClient(t, config);
-  assert.equal(normal.sent[0].payload.parameters.max_sentence_silence, 1500);
-  normal.receive(asrSentence('one')); normal.receive(asrSentence('two'));
-  assert.deepEqual(normal.prompts, ['one', 'two']);
-  const gummy = await conversationClient(t, { ...config, asrModel: 'gummy-realtime-v1', silenceMs: 2600 });
-  assert.equal(gummy.sent[0].payload.parameters.max_end_silence, 2000);
-  gummy.receive(asrSentence('first')); t.mock.timers.tick(500);
-  gummy.receive(asrSentence('sec', false)); t.mock.timers.tick(1000);
-  assert.deepEqual(gummy.prompts, []);
-  gummy.receive(asrSentence('second')); t.mock.timers.tick(599);
-  assert.deepEqual(gummy.prompts, []);
-  t.mock.timers.tick(1); assert.deepEqual(gummy.prompts, ['first second']);
+test('ASR client waits full silenceMs on forced 60s cuts, credits observed pause (<=800ms), and Omni keeps 600ms credit', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const config = { inputMode: 'toggle', silenceMs: 2500 };
+  // 1. Forced segment cut (final text grows with 0ms real silence) -> full 2500ms client wait.
+  const para = await conversationClient(t, config);
+  assert.equal(para.sent[0].payload.parameters.max_sentence_silence, 800);
+  para.receive(asrSentence('前半句', false)); t.mock.timers.tick(50);
+  para.receive(asrSentence('前半句刚好说到六十秒。')); // grew -> observedSilenceMs = 0
+  t.mock.timers.tick(2499); assert.deepEqual(para.prompts, []);
+  para.receive(asrSentence('后半', false)); t.mock.timers.tick(1000);
+  assert.deepEqual(para.prompts, [], 'resumed speech within 2.5s stitches instead of cutting off');
+  // 2. Normal pause (800ms unchanged core text, trailing punctuation added on final) -> 2500 - 800 = 1700ms client wait.
+  para.receive(asrSentence('后半句说完', false)); t.mock.timers.tick(800);
+  para.receive(asrSentence('后半句说完。'));
+  t.mock.timers.tick(1699); assert.deepEqual(para.prompts, []);
+  t.mock.timers.tick(1); assert.deepEqual(para.prompts, ['前半句刚好说到六十秒。后半句说完。']);
+  // 3. Gummy toggle caps server silence at 800ms; older backend sending 2000ms is still capped to 800ms client-side.
+  const gummy = await conversationClient(t, { ...config, asrModel: 'gummy-realtime-v1', silenceMs: 2500 });
+  assert.equal(gummy.sent[0].payload.parameters.max_end_silence, 800);
+  gummy.receive(asrSentence('hello', false)); t.mock.timers.tick(800);
+  gummy.receive(asrSentence('hello'));
+  t.mock.timers.tick(1699); assert.deepEqual(gummy.prompts, []);
+  t.mock.timers.tick(1); assert.deepEqual(gummy.prompts, ['hello']);
+  // 4. Omni realtime keeps its 600ms credit (2500 - 600 = 1900ms).
   const omni = await conversationClient(t, { ...config, speechOutputMode: 'realtime' });
   omni.receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Omni' });
-  t.mock.timers.tick(899); assert.deepEqual(omni.prompts, []);
+  t.mock.timers.tick(1899); assert.deepEqual(omni.prompts, []);
   t.mock.timers.tick(1); assert.deepEqual(omni.prompts, ['Omni']);
 });
 

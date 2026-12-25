@@ -405,8 +405,12 @@ window.__ModuleLoader__.load({
         if (lock.routeMode !== 'conversation' || !lock.autoSend || lock.inputMode !== 'toggle') return 0;
         const ms = lock.silenceMs;
         if (!Number.isInteger(ms) || ms <= 0) return 0;
-        // Standalone ASR reports its negotiated pause. Realtime transcripts still cost ~600ms.
-        const upstream = Number.isInteger(serverSilenceMs) && serverSilenceMs > 0 ? serverSilenceMs : 600;
+        // Standalone ASR reports actually observed server silence (0..800ms); cap credit at 800ms
+        // so forced 60s segment cuts (or an un-restarted older backend) never fire prematurely.
+        // Realtime transcripts (no serverSilenceMs) still cost ~600ms upstream.
+        const upstream = Number.isInteger(serverSilenceMs) && serverSilenceMs >= 0
+          ? Math.min(800, serverSilenceMs)
+          : 600;
         return Math.max(0, ms - upstream);
       }
       function flushStitch() {

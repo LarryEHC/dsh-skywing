@@ -134,7 +134,7 @@ test('only DashScope conversation with mute/MiMo uses inference, including live 
 test('regional ASR endpoints, handshake only, model selection and sentence silence limits', async t => {
   const workspaceId = randomUUID();
   for (const [region, workspace, hostname, inputMode, silenceMs, expected] of [
-    ['beijing', workspaceId, 'dashscope.aliyuncs.com', 'toggle', 4000, 2000],
+    ['beijing', workspaceId, 'dashscope.aliyuncs.com', 'toggle', 4000, 800],
     ['singapore', '', 'dashscope-intl.aliyuncs.com', 'toggle', 100, 500],
     ['singapore', workspaceId, `${workspaceId}.ap-southeast-1.maas.aliyuncs.com`, 'hold', 7000, 6000],
     ['beijing', '', 'dashscope.aliyuncs.com', 'hold', 1, 200],
@@ -157,7 +157,7 @@ test('standalone ASR negotiates duplex PCM, buffers until task-started, emits sp
   assert.match(s.id, /^[a-f0-9]{32}$/);
   assert.deepEqual(s.wire, [{ header: { action: 'run-task', streaming: 'duplex', task_id: s.id },
     payload: { task_group: 'audio', task: 'asr', function: 'recognition', model: 'paraformer-realtime-v2', input: {},
-      parameters: { format: 'pcm', sample_rate: 16000, heartbeat: true, semantic_punctuation_enabled: false, max_sentence_silence: 1500 } } }]);
+      parameters: { format: 'pcm', sample_rate: 16000, heartbeat: true, semantic_punctuation_enabled: false, max_sentence_silence: 800 } } }]);
   voice.audio(''); voice.audio(encoded(1)); voice.audio(encoded(2)); voice.speak('not a recognizer command');
   s.event('task-started', {}, { task_id: randomUUID() });
   assert.equal(s.wire.length, 1);
@@ -369,7 +369,7 @@ test('gummy-realtime-v1 sends transcription_enabled and parses output.transcript
   assert.equal(runTask.payload.model, 'gummy-realtime-v1');
   assert.equal(runTask.payload.parameters.transcription_enabled, true);
   assert.equal(runTask.payload.parameters.translation_enabled, false);
-  assert.equal(runTask.payload.parameters.max_end_silence, 2000);
+  assert.equal(runTask.payload.parameters.max_end_silence, 800);
   socket.event('task-started');
   socket.event('result-generated', { output: { transcription: { text: '你好', sentence_end: false } } });
   socket.event('result-generated', { output: { transcription: { text: '你好世界', sentence_end: true } } });
