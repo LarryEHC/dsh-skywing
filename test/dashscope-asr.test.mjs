@@ -230,6 +230,104 @@ test('clear cancels held clauses, late results and queued PCM without losing the
   assert.equal(sockets.length, 2); assert.equal(voice.status().state, 'listening');
 });
 
+test('ASR hold fallback waits for a stable final, skips partial text and never emits twice', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { voice, sockets, of } = fixture(t, { inputMode: 'hold' });
+  await voice.start();
+  const s = sockets[0]; s.event('task-started'); voice.audio(encoded(1));
+  s.result('first'); s.result('second');
+  t.mock.timers.tick(12000);
+  assert.equal(of('user_utterance').length, 0, 'no timeout while held');
+  voice.commit();
+  t.mock.timers.tick(500); s.result('tai', false);
+  t.mock.timers.tick(1500);
+  assert.equal(of('user_utterance').length, 0, 'never dispatch while the tail is partial');
+  s.result('tail'); t.mock.timers.tick(1500);
+  assert.deepEqual(of('user_utterance').map(e => e.text), ['first second tail']);
+  s.result('late'); s.event('task-finished'); t.mock.timers.tick(12000);
+  assert.equal(of('user_utterance').length, 1);
+  assert.equal(voice.status().state, 'listening');
+});
+
+test('ASR partial emergency stops immediately, absorbs the final and re-arms for ordinary speech', async t => {
+  const f = fixture(t, { inputMode: 'toggle', bargeInMode: 'manual' });
+  await f.voice.start();
+  const s = f.sockets[0]; s.event('task-started');
+  s.result('停', false); s.result('停车场'); assert.equal(f.stops, 0);
+  s.result('别点了', false); assert.equal(f.stops, 1);
+  s.result('别点了！', false); s.result('别点了！'); assert.equal(f.stops, 1);
+  s.result('停止', false); assert.equal(f.stops, 2);
+  s.result('识别结果被改写'); s.result('新一句');
+  assert.deepEqual(f.of('barge_in').map(e => e.stop), [true, true]);
+  assert.deepEqual(f.of('user_utterance').map(e => e.text), ['停车场', '新一句']);
+});
+
+test('ASR spoken stop discards the released hold including its tail without poisoning the next hold', async t => {
+  const f = fixture(t, { inputMode: 'hold' });
+  await f.voice.start();
+  const first = f.sockets[0]; first.event('task-started'); f.voice.audio(encoded(1));
+  first.result('do not submit'); f.voice.commit(); first.result('别点了', false);
+  assert.equal(f.stops, 1);
+  first.result('别点了'); first.result('late tail'); first.event('task-finished');
+  f.voice.audio(encoded(2)); await tick();
+  const second = f.sockets[1]; second.event('task-started'); second.result('停止', false); f.voice.clear();
+  f.voice.audio(encoded(3)); await tick();
+  const third = f.sockets[2]; third.event('task-started'); third.result('next'); f.voice.commit(); third.event('task-finished');
+  assert.equal(f.stops, 2);
+  assert.deepEqual(f.of('user_utterance').map(e => e.text), ['next']);
+});
+
+for (const event of ['task-started', 'task-finished']) test(`ASR ${event} watchdog fails a silent task and allows a clean restart`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { voice, sockets, of } = fixture(t, { inputMode: 'hold' });
+  await voice.start();
+  const s = sockets[0]; voice.audio(encoded(1)); voice.commit();
+  if (event === 'task-finished') {
+    t.mock.timers.tick(7000);
+    s.event('task-started');
+    assert.equal(s.wire.at(-1).header.action, 'finish-task');
+    voice.audio(encoded(2)); // The queued turn must not reconnect on failure.
+  }
+  s.event(event, {}, { task_id: randomUUID() });
+  t.mock.timers.tick(event === 'task-started' ? 7999 : 4999);
+  assert.equal(voice.status().state, 'listening');
+  t.mock.timers.tick(3001);
+  assert.equal(voice.status().state, 'error');
+  assert.match(of('action').at(-1).text, new RegExp(event));
+  assert.ok(s.closed && s.handlers.signal.aborted);
+  s.event(event); assert.equal(sockets.length, 1);
+  await voice.start(); sockets[1].event('task-started'); t.mock.timers.tick(12000);
+  assert.equal(voice.status().state, 'listening');
+  assert.equal(of('user_utterance').length, 0);
+});
+
+test('ASR failed finish-task send never flushes a truncated hold via the fallback', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { voice, sockets, of } = fixture(t, { inputMode: 'hold' });
+  await voice.start();
+  const s = sockets[0]; s.event('task-started'); voice.audio(encoded(1)); s.result('discard');
+  s.send = () => { throw new Error('WebSocket unavailable'); };
+  assert.throws(() => voice.commit(), /WebSocket unavailable/);
+  assert.equal(voice.status().state, 'error');
+  t.mock.timers.tick(12000);
+  assert.equal(of('action').length, 1);
+  assert.equal(of('user_utterance').length, 0);
+});
+
+test('ASR stop, clear and socket close disarm pending handshake and hold timers', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { voice, sockets, of } = fixture(t, { inputMode: 'hold' });
+  await voice.start(); voice.clear();
+  voice.audio(encoded(1)); await tick();
+  sockets[1].event('task-started'); sockets[1].result('discard'); voice.commit(); await voice.stop();
+  await voice.start(); sockets[2].handlers.closed();
+  assert.equal(voice.status().state, 'error');
+  await voice.start(); sockets[3].event('task-started'); t.mock.timers.tick(15000);
+  assert.equal(voice.status().state, 'listening');
+  assert.equal(of('action').length, 1);
+  assert.equal(of('user_utterance').length, 0);
+});
+
 test('task-failed surfaces redacted code and message before error, never reconnects', async t => {
   const workspaceId = randomUUID();
   const { voice, sockets, key, events } = fixture(t, { workspaceId });

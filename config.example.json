@@ -45,6 +45,7 @@
     "enabled": false,
     "kind": "dashscope-qwen-omni-realtime",
     "model": "qwen3.8-omni-flash-realtime",
+    "asrModel": "paraformer-realtime-v2",
     "region": "beijing",
     "workspaceId": "",
     "proxyUrl": "",

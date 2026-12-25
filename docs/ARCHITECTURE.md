@@ -126,9 +126,15 @@ audio, interruptions and tool calls. The five routes differ only in who answers 
 | --- | --- | --- | --- |
 | `realtime_butler` | realtime model | realtime model, may ask the planner | sub-brain |
 | `vision_stream` | realtime model, which also sees live frames | realtime model, may ask the planner | realtime model through `fast_act` (Terra grounds clicks and drags), optionally as a continuous autopilot run, or the sub-brain |
-| `conversation` | realtime model (transcription) | planner, optionally read by MiMo | planner's tools |
+| `conversation` | standalone ASR or realtime transcription | planner, optionally read by MiMo | planner's tools |
 | `direct_subbrain` | realtime model | realtime model | sub-brain |
 | `escort_only` | nothing | planner, optionally read by MiMo | planner's tools |
+
+With DashScope, `conversation` + `mute` or `mimo` streams 16 kHz PCM to standalone ASR
+at `/api-ws/v1/inference` (`voice.asrModel`, default `paraformer-realtime-v2`). A hold
+produces one prompt after release. Open-mic mode forwards each final with the negotiated
+silence window so the browser waits only for the remainder. Native realtime speech and
+Gemini Live keep their realtime connections.
 
 `lib/session-lock.js` binds voice and desktop control to one conversation and one browser
 tab. Pausing keeps the binding and stops input; closing the tab releases it after a 10 s

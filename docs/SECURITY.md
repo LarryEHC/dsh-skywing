@@ -8,9 +8,10 @@ screens. This page states what it defends against, how, and what it does not att
 | Recipient | Receives |
 | --- | --- |
 | Vision provider (your DSH provider) | Screenshots of the selected display, UIA control names and IDs, the goal. On the `vision_stream` route with Terra targeting (default): the current frame, the target the realtime model named and its rough hint, once per click or drag |
+| DashScope standalone ASR (`conversation` with `mute` or `mimo`) | Microphone PCM and recognition settings over `/api-ws/v1/inference`; no screen frames, typed prompts or tool results |
 | Realtime voice service (DashScope or Gemini) | Microphone audio, text you send, short tool result summaries. On the `vision_stream` route only: JPEG frames of the target display at 0.5, 1 or 2 FPS |
 | Xiaomi MiMo (only when chosen as speech output) | The sentences to be read aloud |
-| The bound DSH session's provider (on `ask_main_brain`) | The delegated request, queued into that session like a typed prompt; anything the session then reads or searches follows DSH's own policy |
+| The bound DSH session's provider | Submitted `conversation` transcripts or delegated `ask_main_brain` requests, like typed prompts; anything the session then reads or searches follows DSH's own policy |
 
 Nothing else is transmitted. No telemetry, no update check. Text-only use contacts the vision
 provider alone. Activity logs (below) stay on this machine.

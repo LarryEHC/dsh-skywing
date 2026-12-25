@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { setTimeout as delay, setImmediate as tick } from 'node:timers/promises';
@@ -18,7 +19,7 @@ const asrSentence = (text, sentence_end = true) => ({ header: { event: 'result-g
 const wav = Buffer.from('RIFF....WAVE').toString('base64');
 const response = () => Response.json({ choices: [{ message: { audio: { data: wav } } }] });
 function fixture(t) {
-  const home = mkdtempSync(join(process.cwd(), 'skywing-fixture-'));
+  const home = mkdtempSync(join(tmpdir(), 'skywing-fixture-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   return { dshHome: home, home, toml: join(home, 'no.toml'), env: { DASHSCOPE_API_KEY: randomUUID(), GEMINI_API_KEY: randomUUID() } };
 }
@@ -561,7 +562,7 @@ function socketFixture(t, config = {}) {
   let receive;
   const voice = new DashScopeRealtimeVoice({ ...fixture(t), config, connect: (_, __, handlers) => {
     receive = data => handlers.message(JSON.stringify(data));
-    return { send: packet => sent.push(packet), close() {} };
+    return { send: packet => sent.push(packet), sendBinary: frame => sent.push(frame), close() {} };
   } });
   return { voice, sent, receive: data => receive(data),
     ask: id => receive({ type: 'response.function_call_arguments.done', call_id: id, name: 'ask_main_brain', arguments: JSON.stringify({ request: '检查仓库' }) }) };
@@ -1299,6 +1300,50 @@ test('client media: real pump errors surface server details and track.onended re
   processor.onaudioprocess({ inputBuffer: { getChannelData: () => [.25, .5] } });
   for (let i = 0; i < 10 && !c.state().error; i++) await tick();
   assert.match(c.state().error, /Voice session not ready/);
+});
+
+async function conversationClient(t, options) {
+  const prompts = [];
+  const c = loadClient({ sessions: { binding: () => ({ session: { prompt: parts => prompts.push(parts[0].text) } }) } });
+  const lock = { ...clientLock, ...options };
+  c.stream.onopen(); c.stream.send('lock', lock); await tick();
+  const { voice, receive, sent } = socketFixture(t, { voice: lock });
+  t.after(() => voice.stop());
+  voice.subscribe(e => c.stream.send(e.type === 'user_utterance' ? 'utterance' : e.type, e));
+  await voice.start();
+  if (sent[0].header?.action === 'run-task') receive({ header: { event: 'task-started' } });
+  return { voice, receive, prompts, sent };
+}
+
+test('ASR client sends one prompt for multiple hold clauses plus the post-release final', async t => {
+  const { voice, receive, prompts } = await conversationClient(t, { inputMode: 'hold', bargeInMode: 'manual', silenceMs: 1500 });
+  voice.audio('AQI='); receive(asrSentence('打开')); receive(asrSentence('项目')); receive(asrSentence('read', false));
+  assert.deepEqual(prompts, []);
+  voice.commit(); receive(asrSentence('read')); receive(asrSentence('me'));
+  assert.deepEqual(prompts, [], 'wait for the entire tail, not just key-up');
+  receive({ header: { event: 'task-finished' } });
+  assert.deepEqual(prompts, ['打开项目read me']);
+});
+
+test('ASR client only waits for residual toggle silence, including after speech resumes; Omni keeps 600ms credit', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const config = { inputMode: 'toggle', silenceMs: 1500 };
+  const normal = await conversationClient(t, config);
+  assert.equal(normal.sent[0].payload.parameters.max_sentence_silence, 1500);
+  normal.receive(asrSentence('one')); normal.receive(asrSentence('two'));
+  assert.deepEqual(normal.prompts, ['one', 'two']);
+  const gummy = await conversationClient(t, { ...config, asrModel: 'gummy-realtime-v1', silenceMs: 2600 });
+  assert.equal(gummy.sent[0].payload.parameters.max_end_silence, 2000);
+  gummy.receive(asrSentence('first')); t.mock.timers.tick(500);
+  gummy.receive(asrSentence('sec', false)); t.mock.timers.tick(1000);
+  assert.deepEqual(gummy.prompts, []);
+  gummy.receive(asrSentence('second')); t.mock.timers.tick(599);
+  assert.deepEqual(gummy.prompts, []);
+  t.mock.timers.tick(1); assert.deepEqual(gummy.prompts, ['first second']);
+  const omni = await conversationClient(t, { ...config, speechOutputMode: 'realtime' });
+  omni.receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Omni' });
+  t.mock.timers.tick(899); assert.deepEqual(omni.prompts, []);
+  t.mock.timers.tick(1); assert.deepEqual(omni.prompts, ['Omni']);
 });
 
 test('client conversation stitch: waits out silenceMs, freezes while user speaks, stitches clauses, recovers from cough, cancels on stop/pause, immediate on hold', async () => {

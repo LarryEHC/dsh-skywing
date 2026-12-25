@@ -384,7 +384,7 @@ window.__ModuleLoader__.load({
         update({ error: t('errOpen') });
       }
       let holding, ctrlTimer, recorded = false;
-      let stitchParts = [], stitchTimer = null, stitchSessionId = '', stitchLockedAt = 0, userSpeaking = false;
+      let stitchParts = [], stitchTimer = null, stitchDelay = 0, stitchSessionId = '', stitchLockedAt = 0, userSpeaking = false;
       function joinUtterances(parts) {
         let out = '';
         for (const raw of parts) {
@@ -401,13 +401,13 @@ window.__ModuleLoader__.load({
         stitchParts = []; stitchSessionId = ''; stitchLockedAt = 0;
         if (dropSubtitle && had) update({ subtitle: '' });
       }
-      function stitchWaitMs(lock) {
+      function stitchWaitMs(lock, serverSilenceMs) {
         if (lock.routeMode !== 'conversation' || !lock.autoSend || lock.inputMode !== 'toggle') return 0;
         const ms = lock.silenceMs;
         if (!Number.isInteger(ms) || ms <= 0) return 0;
-        // Upstream ASR (e.g. gummy-realtime-v1) already pauses ~600ms before emitting completed;
-        // hold the remaining silence window client-side so clauses stitch into one prompt.
-        return Math.max(0, ms - 600);
+        // Standalone ASR reports its negotiated pause. Realtime transcripts still cost ~600ms.
+        const upstream = Number.isInteger(serverSilenceMs) && serverSilenceMs > 0 ? serverSilenceMs : 600;
+        return Math.max(0, ms - upstream);
       }
       function flushStitch() {
         if (stitchTimer) { clearTimeout(stitchTimer); stitchTimer = null; }
@@ -420,29 +420,27 @@ window.__ModuleLoader__.load({
             lock.sessionId !== sessionId || lock.lockedAt !== lockedAt) return;
         void deliver({ text, sessionId, final: true }).catch(() => update({ error: t('errDispatchSession') }));
       }
-      function armStitch(lock) {
+      function armStitch() {
         if (stitchTimer) { clearTimeout(stitchTimer); stitchTimer = null; }
         if (!stitchParts.length || userSpeaking) return;
-        const wait = stitchWaitMs(lock);
-        if (wait <= 0) return flushStitch();
-        stitchTimer = setTimeout(flushStitch, wait);
+        stitchTimer = setTimeout(flushStitch, stitchDelay);
       }
       function queueUtterance(e) {
         const { lock } = snapshot;
         if (lock.paused || !owns(lock) || e.sessionId !== lock.sessionId || !e.final || lock.routeMode !== 'conversation') return;
-        const wait = stitchWaitMs(lock);
+        const wait = stitchWaitMs(lock, e.serverSilenceMs);
         if (wait <= 0) {
           clearStitch(false);
           void deliver(e).catch(() => update({ error: t('errDispatchSession') }));
           return;
         }
         if (stitchSessionId && (stitchSessionId !== e.sessionId || stitchLockedAt !== lock.lockedAt)) clearStitch(false);
-        stitchSessionId = e.sessionId; stitchLockedAt = lock.lockedAt;
+        stitchSessionId = e.sessionId; stitchLockedAt = lock.lockedAt; stitchDelay = wait;
         const seg = String(e.text || '').trim();
         if (seg) stitchParts.push(seg);
         userSpeaking = false;
         update({ subtitle: t('stitchPending') + joinUtterances(stitchParts) });
-        armStitch(lock);
+        armStitch();
       }
       function closeMic() {
         clearStitch(false); userSpeaking = false;
@@ -633,7 +631,7 @@ window.__ModuleLoader__.load({
         if (type === 'speech_state') {
           userSpeaking = !!e.active;
           if (userSpeaking) { if (stitchTimer) { clearTimeout(stitchTimer); stitchTimer = null; } }
-          else if (stitchParts.length) armStitch(snapshot.lock);
+          else if (stitchParts.length) armStitch();
           return;
         }
         if (type === 'barge_in') {
